@@ -28,6 +28,15 @@ data class PersianDate(
         return if (persianDigits) toPersianDigits(raw) else raw
     }
 
+    fun monthName(): String = MONTH_NAMES.getOrElse(month - 1) { month.toString() }
+
+    fun formatMonthYear(persianDigits: Boolean = true): String {
+        val raw = "${monthName()} $year"
+        return if (persianDigits) toPersianDigits(raw) else raw
+    }
+
+    fun yearMonthKey(): String = "%04d-%02d".format(year, month)
+
     companion object {
         val MONTH_NAMES = listOf(
             "فروردین", "اردیبهشت", "خرداد",
@@ -41,6 +50,25 @@ data class PersianDate(
         )
 
         fun today(): PersianDate = fromTimestamp(System.currentTimeMillis())
+
+        fun currentMonthRange(): Pair<PersianDate, PersianDate> {
+            val now = today()
+            val start = PersianDate(now.year, now.month, 1)
+            val end = PersianDate(now.year, now.month, daysInMonth(now.year, now.month))
+            return start to end
+        }
+
+        fun previousMonthRange(): Pair<PersianDate, PersianDate> {
+            val now = today()
+            val (prevYear, prevMonth) = if (now.month == 1) {
+                (now.year - 1) to 12
+            } else {
+                now.year to (now.month - 1)
+            }
+            val start = PersianDate(prevYear, prevMonth, 1)
+            val end = PersianDate(prevYear, prevMonth, daysInMonth(prevYear, prevMonth))
+            return start to end
+        }
 
         fun fromTimestamp(epochMillis: Long): PersianDate {
             val cal = Calendar.getInstance(TimeZone.getDefault()).apply {

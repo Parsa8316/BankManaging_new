@@ -28,4 +28,26 @@ data class TransactionFilter(
         }
 
     val isActive: Boolean get() = activeCount > 0
+
+    val isCurrentMonthRange: Boolean
+        get() {
+            val (start, end) = PersianDate.currentMonthRange()
+            return fromDate == start && toDate == end
+        }
+
+    val isPreviousMonthRange: Boolean
+        get() {
+            val (start, end) = PersianDate.previousMonthRange()
+            return fromDate == start && toDate == end
+        }
+
+    val hasNoDateRange: Boolean
+        get() = fromDate == null && toDate == null
+
+    companion object {
+        fun currentMonthDefault(): TransactionFilter {
+            val (start, end) = PersianDate.currentMonthRange()
+            return TransactionFilter(fromDate = start, toDate = end)
+        }
+    }
 }

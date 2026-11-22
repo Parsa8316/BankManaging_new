@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Info
@@ -38,11 +40,13 @@ import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,11 +74,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bankmanaging.app.R
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.DefaultSmsPatterns
+import com.bankmanaging.app.model.PersianDate
+import com.bankmanaging.app.model.TransactionFilter
 import com.bankmanaging.app.model.TransactionKind
 import com.bankmanaging.app.ui.components.TransactionDetailSheet
 import com.bankmanaging.app.ui.theme.LocalFinancialColors
@@ -88,6 +95,10 @@ fun DashboardScreen(
     onRefresh: () -> Unit,
     onSearchChange: (String) -> Unit,
     onClearFilters: () -> Unit,
+    onSelectCurrentMonth: () -> Unit,
+    onSelectPreviousMonth: () -> Unit,
+    onSelectAllMonths: () -> Unit,
+    onToggleIgnoreTransaction: (Long) -> Unit,
     onOpenFilter: () -> Unit,
     onOpenSettings: () -> Unit,
     onAnalyzeSingleSms: (String, String) -> BankTransaction,
@@ -113,6 +124,7 @@ fun DashboardScreen(
             item(key = "header") {
                 DashboardTopHeader(
                     transactionCount = uiState.filteredTransactions.size,
+                    ignoredCount = uiState.ignoredCountInFiltered,
                     persianDigits = uiState.usePersianDigits,
                     onAnalyzeClick = { showQuickAnalyzer = true },
                     onRefreshClick = onRefresh
@@ -132,6 +144,16 @@ fun DashboardScreen(
                     netFlow = uiState.netFlow,
                     latestBalance = uiState.latestBalance,
                     persianDigits = uiState.usePersianDigits
+                )
+            }
+
+            item(key = "period_selector") {
+                PeriodQuickSwitchRow(
+                    filter = uiState.filter,
+                    persianDigits = uiState.usePersianDigits,
+                    onSelectCurrentMonth = onSelectCurrentMonth,
+                    onSelectPreviousMonth = onSelectPreviousMonth,
+                    onSelectAllMonths = onSelectAllMonths
                 )
             }
 
@@ -162,8 +184,10 @@ fun DashboardScreen(
                     EmptyTransactionsCard(
                         hasSenders = uiState.bankSenders.isNotEmpty(),
                         hasActiveFilter = uiState.filter.isActive,
+                        isCurrentMonthOnly = uiState.filter.isCurrentMonthRange,
                         onOpenSettings = onOpenSettings,
                         onClearFilters = onClearFilters,
+                        onSelectAllMonths = onSelectAllMonths,
                         onOpenAnalyzer = { showQuickAnalyzer = true }
                     )
                 }
@@ -172,8 +196,10 @@ fun DashboardScreen(
                     items = uiState.filteredTransactions,
                     key = { "${it.id}_${it.timestampMillis}" }
                 ) { tx ->
+                    val isIgnored = tx.id in uiState.ignoredTransactionIds
                     TransactionItemCard(
                         transaction = tx,
+                        isIgnored = isIgnored,
                         persianDigits = uiState.usePersianDigits,
                         onClick = { selectedTransaction = tx }
                     )
@@ -188,9 +214,12 @@ fun DashboardScreen(
 
     selectedTransaction?.let { tx ->
         val copiedMsg = stringResource(R.string.detail_copied_toast)
+        val isIgnored = tx.id in uiState.ignoredTransactionIds
         TransactionDetailSheet(
             transaction = tx,
+            isIgnored = isIgnored,
             persianDigits = uiState.usePersianDigits,
+            onToggleIgnore = { onToggleIgnoreTransaction(tx.id) },
             onDismiss = { selectedTransaction = null },
             onCopied = { onShowMessage(copiedMsg) }
         )
@@ -208,6 +237,7 @@ fun DashboardScreen(
 @Composable
 private fun DashboardTopHeader(
     transactionCount: Int,
+    ignoredCount: Int,
     persianDigits: Boolean,
     onAnalyzeClick: () -> Unit,
     onRefreshClick: () -> Unit
@@ -223,11 +253,21 @@ private fun DashboardTopHeader(
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onBackground
             )
+            val countText = stringResource(
+                R.string.dashboard_transaction_count,
+                Formatters.formatNumber(transactionCount.toLong(), persianDigits)
+            )
+            val subtitle = if (ignoredCount > 0) {
+                val ignoredLabel = stringResource(
+                    R.string.dashboard_ignored_count,
+                    Formatters.formatNumber(ignoredCount.toLong(), persianDigits)
+                )
+                "$countText  •  $ignoredLabel"
+            } else {
+                countText
+            }
             Text(
-                text = stringResource(
-                    R.string.dashboard_transaction_count,
-                    Formatters.formatNumber(transactionCount.toLong(), persianDigits)
-                ),
+                text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -255,6 +295,66 @@ private fun DashboardTopHeader(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PeriodQuickSwitchRow(
+    filter: TransactionFilter,
+    persianDigits: Boolean,
+    onSelectCurrentMonth: () -> Unit,
+    onSelectPreviousMonth: () -> Unit,
+    onSelectAllMonths: () -> Unit
+) {
+    val currentMonthName = remember(persianDigits) {
+        PersianDate.today().monthName()
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterChip(
+            selected = filter.isCurrentMonthRange,
+            onClick = onSelectCurrentMonth,
+            label = {
+                Text(
+                    text = "${stringResource(R.string.period_current_month)} ($currentMonthName)",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.CalendarMonth,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+            },
+            modifier = Modifier.testTag("dashboard_period_current_month")
+        )
+        FilterChip(
+            selected = filter.isPreviousMonthRange,
+            onClick = onSelectPreviousMonth,
+            label = {
+                Text(
+                    text = stringResource(R.string.period_previous_month),
+                    maxLines = 1
+                )
+            },
+            modifier = Modifier.testTag("dashboard_period_previous_month")
+        )
+        FilterChip(
+            selected = filter.hasNoDateRange,
+            onClick = onSelectAllMonths,
+            label = {
+                Text(
+                    text = stringResource(R.string.period_all_months),
+                    maxLines = 1
+                )
+            },
+            modifier = Modifier.testTag("dashboard_period_all_months")
+        )
     }
 }
 
@@ -569,20 +669,50 @@ private fun SearchAndFilterBar(
 @Composable
 private fun TransactionItemCard(
     transaction: BankTransaction,
+    isIgnored: Boolean,
     persianDigits: Boolean,
     onClick: () -> Unit
 ) {
     val financial = LocalFinancialColors.current
     val (accentColor, containerColor, icon) = when (transaction.kind) {
-        TransactionKind.INCOME -> Triple(financial.income, financial.incomeContainer, Icons.Rounded.ArrowDownward)
-        TransactionKind.OUTCOME -> Triple(financial.outcome, financial.outcomeContainer, Icons.Rounded.ArrowUpward)
-        TransactionKind.OTHER -> Triple(financial.other, financial.otherContainer, Icons.Rounded.Info)
+        TransactionKind.INCOME -> Triple(
+            if (isIgnored) financial.incomeMuted else financial.income,
+            if (isIgnored) financial.incomeMutedContainer else financial.incomeContainer,
+            Icons.Rounded.ArrowDownward
+        )
+        TransactionKind.OUTCOME -> Triple(
+            if (isIgnored) financial.outcomeMuted else financial.outcome,
+            if (isIgnored) financial.outcomeMutedContainer else financial.outcomeContainer,
+            Icons.Rounded.ArrowUpward
+        )
+        TransactionKind.OTHER -> Triple(
+            if (isIgnored) financial.otherMuted else financial.other,
+            if (isIgnored) financial.otherMutedContainer else financial.otherContainer,
+            Icons.Rounded.Info
+        )
+    }
+
+    val cardColor = if (isIgnored) {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val titleColor = if (isIgnored) {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.50f)
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val secondaryColor = if (isIgnored) {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.52f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
+        color = cardColor,
+        tonalElevation = if (isIgnored) 0.dp else 1.dp,
+        border = if (isIgnored) BorderStroke(1.dp, accentColor.copy(alpha = 0.28f)) else null,
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
@@ -604,10 +734,10 @@ private fun TransactionItemCard(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = icon,
+                    imageVector = if (isIgnored) Icons.Rounded.VisibilityOff else icon,
                     contentDescription = transaction.type,
                     tint = accentColor,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
@@ -615,25 +745,47 @@ private fun TransactionItemCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Text(
-                    text = transaction.type,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = transaction.type,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = titleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isIgnored) {
+                        Surface(
+                            color = containerColor,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.tx_ignored_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accentColor,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(
+                            alpha = if (isIgnored) 0.55f else 1f
+                        ),
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Text(
                             text = transaction.bankName,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = secondaryColor,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -642,7 +794,7 @@ private fun TransactionItemCard(
                     Text(
                         text = transaction.formattedDateTime(persianDigits),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = secondaryColor,
                         maxLines = 1
                     )
                 }
@@ -657,13 +809,14 @@ private fun TransactionItemCard(
                     ),
                     style = MaterialTheme.typography.titleSmall,
                     color = accentColor,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    textDecoration = if (isIgnored) TextDecoration.LineThrough else TextDecoration.None
                 )
                 if (transaction.balanceToman != null) {
                     Text(
                         text = "مانده: ${Formatters.formatNumber(transaction.balanceToman, persianDigits)}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = secondaryColor
                     )
                 }
             }
@@ -675,8 +828,10 @@ private fun TransactionItemCard(
 private fun EmptyTransactionsCard(
     hasSenders: Boolean,
     hasActiveFilter: Boolean,
+    isCurrentMonthOnly: Boolean,
     onOpenSettings: () -> Unit,
     onClearFilters: () -> Unit,
+    onSelectAllMonths: () -> Unit,
     onOpenAnalyzer: () -> Unit
 ) {
     Surface(
@@ -714,10 +869,10 @@ private fun EmptyTransactionsCard(
             )
 
             Text(
-                text = if (!hasSenders) {
-                    stringResource(R.string.dashboard_empty_no_senders)
-                } else {
-                    stringResource(R.string.dashboard_empty_no_matches)
+                text = when {
+                    !hasSenders -> stringResource(R.string.dashboard_empty_no_senders)
+                    isCurrentMonthOnly -> "در ماه جاری تراکنشی یافت نشد. می‌توانید همه ماه‌ها را مشاهده کنید."
+                    else -> stringResource(R.string.dashboard_empty_no_matches)
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -726,7 +881,16 @@ private fun EmptyTransactionsCard(
 
             Spacer(Modifier.height(4.dp))
 
-            if (hasActiveFilter) {
+            if (isCurrentMonthOnly && hasSenders) {
+                FilledTonalButton(
+                    onClick = onSelectAllMonths,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("empty_show_all_months_button")
+                ) {
+                    Text(stringResource(R.string.period_all_months))
+                }
+            } else if (hasActiveFilter) {
                 Button(
                     onClick = onClearFilters,
                     modifier = Modifier.fillMaxWidth()

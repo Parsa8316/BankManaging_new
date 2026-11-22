@@ -18,10 +18,16 @@ import com.bankmanaging.app.data.ThemeMode
 data class FinancialColors(
     val income: Color,
     val incomeContainer: Color,
+    val incomeMuted: Color,
+    val incomeMutedContainer: Color,
     val outcome: Color,
     val outcomeContainer: Color,
+    val outcomeMuted: Color,
+    val outcomeMutedContainer: Color,
     val other: Color,
     val otherContainer: Color,
+    val otherMuted: Color,
+    val otherMutedContainer: Color,
     val heroStart: Color,
     val heroEnd: Color
 )
@@ -29,10 +35,16 @@ data class FinancialColors(
 private val LightFinancialColors = FinancialColors(
     income = IncomeEmerald,
     incomeContainer = IncomeContainerLight,
+    incomeMuted = IncomeMutedLight,
+    incomeMutedContainer = IncomeMutedContainerLight,
     outcome = OutcomeRose,
     outcomeContainer = OutcomeContainerLight,
+    outcomeMuted = OutcomeMutedLight,
+    outcomeMutedContainer = OutcomeMutedContainerLight,
     other = OtherAmber,
     otherContainer = OtherContainerLight,
+    otherMuted = OtherMutedLight,
+    otherMutedContainer = OtherMutedContainerLight,
     heroStart = SapphireDeep,
     heroEnd = SapphirePrimary
 )
@@ -40,10 +52,16 @@ private val LightFinancialColors = FinancialColors(
 private val DarkFinancialColors = FinancialColors(
     income = IncomeEmeraldDark,
     incomeContainer = IncomeContainerDark,
+    incomeMuted = IncomeMutedDark,
+    incomeMutedContainer = IncomeMutedContainerDark,
     outcome = OutcomeRoseDark,
     outcomeContainer = OutcomeContainerDark,
+    outcomeMuted = OutcomeMutedDark,
+    outcomeMutedContainer = OutcomeMutedContainerDark,
     other = OtherAmberDark,
     otherContainer = OtherContainerDark,
+    otherMuted = OtherMutedDark,
+    otherMutedContainer = OtherMutedContainerDark,
     heroStart = Color(0xFF0E2157),
     heroEnd = Color(0xFF1A3E99)
 )

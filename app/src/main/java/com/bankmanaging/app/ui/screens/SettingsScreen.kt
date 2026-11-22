@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,20 +20,27 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -55,13 +64,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.bankmanaging.app.R
 import com.bankmanaging.app.data.ThemeMode
 import com.bankmanaging.app.model.CurrencyUnit
 import com.bankmanaging.app.model.ExtractionMode
+import com.bankmanaging.app.model.PersianDate
 import com.bankmanaging.app.model.SmsPattern
+import com.bankmanaging.app.ui.theme.LocalFinancialColors
+import com.bankmanaging.app.ui.util.Formatters
+import com.bankmanaging.app.ui.util.ThousandsSeparatorVisualTransformation
 import com.bankmanaging.app.viewmodel.BankUiState
+
+private val ThresholdPresets = listOf(
+    5_000_000L,
+    10_000_000L,
+    20_000_000L,
+    50_000_000L
+)
 
 @Composable
 fun SettingsScreen(
@@ -76,6 +97,10 @@ fun SettingsScreen(
     onResetDefaultPatterns: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onPersianDigitsChange: (Boolean) -> Unit,
+    onSpendingAlertsToggle: (Boolean) -> Unit,
+    onAddSpendingThreshold: (String) -> String?,
+    onRemoveSpendingThreshold: (Long) -> Unit,
+    onTestSpendingAlert: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -242,6 +267,19 @@ fun SettingsScreen(
                     }
                 }
 
+                item(key = "spending_alerts_card") {
+                    SpendingAlertsCard(
+                        enabled = uiState.spendingAlertsEnabled,
+                        thresholds = uiState.spendingAlertThresholds,
+                        currentMonthOutcome = uiState.currentMonthOutcome,
+                        persianDigits = uiState.usePersianDigits,
+                        onToggleEnabled = onSpendingAlertsToggle,
+                        onAddThreshold = onAddSpendingThreshold,
+                        onRemoveThreshold = onRemoveSpendingThreshold,
+                        onTestNotification = onTestSpendingAlert
+                    )
+                }
+
                 item(key = "appearance_card") {
                     AppearanceSettingsCard(
                         themeMode = uiState.themeMode,
@@ -316,6 +354,7 @@ fun SettingsScreen(
                 items(uiState.smsPatterns, key = { it.id }) { pattern ->
                     SmsPatternCard(
                         pattern = pattern,
+                        persianDigits = uiState.usePersianDigits,
                         onToggle = { enabled -> onTogglePattern(pattern.id, enabled) },
                         onEdit = { onEditPattern(pattern.id) },
                         onDuplicate = { onDuplicatePattern(pattern) },
@@ -383,9 +422,312 @@ fun SettingsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SpendingAlertsCard(
+    enabled: Boolean,
+    thresholds: List<Long>,
+    currentMonthOutcome: Long,
+    persianDigits: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onAddThreshold: (String) -> String?,
+    onRemoveThreshold: (Long) -> Unit,
+    onTestNotification: () -> Unit
+) {
+    val financial = LocalFinancialColors.current
+    val numberTransformation = remember(persianDigits) {
+        ThousandsSeparatorVisualTransformation(persianDigits)
+    }
+    var thresholdInput by remember { mutableStateOf("") }
+    var thresholdError by remember { mutableStateOf<String?>(null) }
+    val monthLabel = remember(persianDigits) {
+        PersianDate.today().formatMonthYear(persianDigits)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_spending_alerts_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.NotificationsActive,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.alerts_card_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = stringResource(R.string.alerts_card_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Master switch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.alerts_enable_label),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled,
+                    modifier = Modifier.testTag("settings_alerts_enable_switch")
+                )
+            }
+
+            // Current month spending summary
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.alerts_current_month_spend, monthLabel),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = Formatters.formatToman(currentMonthOutcome, persianDigits),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = financial.outcome,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+            // Add new threshold input with comma visual transformation
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                OutlinedTextField(
+                    value = thresholdInput,
+                    onValueChange = { raw ->
+                        thresholdInput = Formatters.extractDigitsOnly(raw)
+                        thresholdError = null
+                    },
+                    label = { Text(stringResource(R.string.alerts_threshold_input_hint)) },
+                    isError = thresholdError != null,
+                    supportingText = thresholdError?.let { err -> { Text(err) } },
+                    singleLine = true,
+                    visualTransformation = numberTransformation,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_alert_threshold_input")
+                )
+                Button(
+                    onClick = {
+                        val err = onAddThreshold(thresholdInput)
+                        if (err == null) {
+                            thresholdInput = ""
+                        } else {
+                            thresholdError = err
+                        }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .testTag("settings_add_threshold_button")
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.alerts_add_threshold), fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // Quick preset threshold chips (comma-separated)
+            val remainingPresets = ThresholdPresets.filterNot { it in thresholds }
+            if (remainingPresets.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    remainingPresets.forEach { preset ->
+                        AssistChip(
+                            onClick = { onAddThreshold(preset.toString()) },
+                            label = {
+                                Text("+ ${Formatters.formatNumber(preset, persianDigits)}")
+                            },
+                            modifier = Modifier.testTag("settings_preset_threshold_$preset")
+                        )
+                    }
+                }
+            }
+
+            // List of configured thresholds
+            if (thresholds.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = stringResource(R.string.alerts_thresholds_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    thresholds.forEach { threshold ->
+                        val exceeded = currentMonthOutcome > threshold
+                        val progress = if (threshold > 0L) {
+                            (currentMonthOutcome.toFloat() / threshold.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        val statusColor = if (exceeded) financial.outcome else financial.income
+
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (exceeded) {
+                                financial.outcomeContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_threshold_item_$threshold")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (exceeded) Icons.Rounded.WarningAmber else Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = statusColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column {
+                                            Text(
+                                                text = Formatters.formatToman(threshold, persianDigits),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = if (exceeded) {
+                                                    stringResource(R.string.alerts_threshold_exceeded)
+                                                } else {
+                                                    stringResource(
+                                                        R.string.alerts_threshold_remaining,
+                                                        Formatters.formatToman(
+                                                            (threshold - currentMonthOutcome).coerceAtLeast(0L),
+                                                            persianDigits
+                                                        )
+                                                    )
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = statusColor
+                                            )
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = { onRemoveThreshold(threshold) },
+                                        modifier = Modifier.testTag("delete_threshold_$threshold")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = stringResource(R.string.patterns_delete),
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    color = statusColor,
+                                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(CircleShape)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onTestNotification,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_test_notification_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.NotificationsActive,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.alerts_test_button))
+            }
+        }
+    }
+}
+
 @Composable
 private fun SmsPatternCard(
     pattern: SmsPattern,
+    persianDigits: Boolean,
     onToggle: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onDuplicate: () -> Unit,
@@ -446,7 +788,7 @@ private fun SmsPatternCard(
                     val unitText = if (pattern.currencyUnit == CurrencyUnit.RIAL) "ریال ← تومان" else "تومان"
                     val amountModeText = when (pattern.amountMode) {
                         ExtractionMode.AUTO_KEYWORD -> "مبلغ هوشمند"
-                        ExtractionMode.LINE_INDEX -> "مبلغ از خط ${pattern.amountLineIndex}"
+                        ExtractionMode.LINE_INDEX -> "مبلغ از خط ${Formatters.formatNumber(pattern.amountLineIndex.toLong(), persianDigits)}"
                         ExtractionMode.REGEX -> "مبلغ با Regex"
                     }
                     Text(

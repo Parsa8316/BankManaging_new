@@ -1,6 +1,7 @@
 package com.bankmanaging.app
 
 import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,9 +37,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -53,6 +57,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.bankmanaging.app.data.SpendingAlertNotifier
 import com.bankmanaging.app.ui.screens.DashboardScreen
 import com.bankmanaging.app.ui.screens.FilterScreen
 import com.bankmanaging.app.ui.screens.PatternEditorScreen
@@ -82,6 +87,11 @@ private data class TopLevelDestination(
     val tag: String
 )
 
+private enum class PendingNotificationAction {
+    ENABLE_ALERTS,
+    TEST_ALERT
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,11 +109,32 @@ fun BankManagingApp(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
+    val context = LocalContext.current
+    val notifDeniedMessage = stringResource(R.string.alerts_permission_denied)
 
-    val smsPermissionLauncher = rememberLauncherForActivityResult(
+    var pendingNotificationAction by remember { mutableStateOf<PendingNotificationAction?>(null) }
+
+    val smsPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val readGranted = grants[Manifest.permission.READ_SMS] == true
+        viewModel.onPermissionResult(readGranted)
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        viewModel.onPermissionResult(granted)
+        val action = pendingNotificationAction
+        pendingNotificationAction = null
+        if (granted) {
+            when (action) {
+                PendingNotificationAction.ENABLE_ALERTS -> viewModel.setSpendingAlertsEnabled(true)
+                PendingNotificationAction.TEST_ALERT -> viewModel.testSpendingAlertNotification()
+                null -> Unit
+            }
+        } else {
+            viewModel.showSnackbar(notifDeniedMessage)
+        }
     }
 
     LaunchedEffect(uiState.snackbarMessage) {
@@ -150,6 +181,17 @@ fun BankManagingApp(
             }
             launchSingleTop = true
             restoreState = true
+        }
+    }
+
+    fun requestNotificationOrRun(action: PendingNotificationAction, block: () -> Unit) {
+        if (SpendingAlertNotifier.hasNotificationPermission(context)) {
+            block()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pendingNotificationAction = action
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            block()
         }
     }
 
@@ -235,11 +277,20 @@ fun BankManagingApp(
                                 DashboardScreen(
                                     uiState = uiState,
                                     onRequestSmsPermission = {
-                                        smsPermissionLauncher.launch(Manifest.permission.READ_SMS)
+                                        smsPermissionsLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.READ_SMS,
+                                                Manifest.permission.RECEIVE_SMS
+                                            )
+                                        )
                                     },
                                     onRefresh = { viewModel.refreshTransactions() },
                                     onSearchChange = { viewModel.updateSearchQuery(it) },
                                     onClearFilters = { viewModel.resetFilter() },
+                                    onSelectCurrentMonth = { viewModel.selectCurrentMonth() },
+                                    onSelectPreviousMonth = { viewModel.selectPreviousMonth() },
+                                    onSelectAllMonths = { viewModel.selectAllMonths() },
+                                    onToggleIgnoreTransaction = { viewModel.toggleIgnoreTransaction(it) },
                                     onOpenFilter = { navigateTopLevel(FilterRoute) },
                                     onOpenSettings = { navigateTopLevel(SettingsRoute) },
                                     onAnalyzeSingleSms = { sms, sender ->
@@ -252,12 +303,11 @@ fun BankManagingApp(
                             composable<FilterRoute> {
                                 FilterScreen(
                                     uiState = uiState,
-                                    onApplyFilter = { newFilter ->
+                                    onFilterChange = { newFilter ->
                                         viewModel.updateFilter(newFilter)
-                                        navigateTopLevel(DashboardRoute)
                                     },
                                     onResetFilter = { viewModel.resetFilter() },
-                                    onShowError = { viewModel.showSnackbar(it) }
+                                    onViewResults = { navigateTopLevel(DashboardRoute) }
                                 )
                             }
 
@@ -280,7 +330,23 @@ fun BankManagingApp(
                                     onDeletePattern = { viewModel.deletePattern(it) },
                                     onResetDefaultPatterns = { viewModel.resetDefaultPatterns() },
                                     onThemeModeChange = { viewModel.setThemeMode(it) },
-                                    onPersianDigitsChange = { viewModel.setUsePersianDigits(it) }
+                                    onPersianDigitsChange = { viewModel.setUsePersianDigits(it) },
+                                    onSpendingAlertsToggle = { enable ->
+                                        if (enable) {
+                                            requestNotificationOrRun(PendingNotificationAction.ENABLE_ALERTS) {
+                                                viewModel.setSpendingAlertsEnabled(true)
+                                            }
+                                        } else {
+                                            viewModel.setSpendingAlertsEnabled(false)
+                                        }
+                                    },
+                                    onAddSpendingThreshold = { viewModel.addSpendingThreshold(it) },
+                                    onRemoveSpendingThreshold = { viewModel.removeSpendingThreshold(it) },
+                                    onTestSpendingAlert = {
+                                        requestNotificationOrRun(PendingNotificationAction.TEST_ALERT) {
+                                            viewModel.testSpendingAlertNotification()
+                                        }
+                                    }
                                 )
                             }
 

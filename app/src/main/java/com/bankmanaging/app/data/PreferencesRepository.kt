@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.SmsPattern
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 
@@ -20,6 +21,21 @@ enum class ThemeMode {
     LIGHT,
     DARK
 }
+
+data class NotifiedAlertState(
+    val monthKey: String = "",
+    val notifiedThresholds: Set<Long> = emptySet()
+)
+
+data class BackgroundAlertSnapshot(
+    val bankSenders: List<String>,
+    val smsPatterns: List<SmsPattern>,
+    val ignoredTransactionIds: Set<Long>,
+    val usePersianDigits: Boolean,
+    val alertsEnabled: Boolean,
+    val thresholds: List<Long>,
+    val notifiedState: NotifiedAlertState
+)
 
 class PreferencesRepository(private val context: Context) {
 
@@ -33,26 +49,19 @@ class PreferencesRepository(private val context: Context) {
         val SMS_PATTERNS = stringPreferencesKey("sms_patterns_json")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val PERSIAN_DIGITS = booleanPreferencesKey("use_persian_digits")
+        val IGNORED_TX_IDS = stringPreferencesKey("ignored_transaction_ids_json")
+        val SPENDING_ALERTS_ENABLED = booleanPreferencesKey("spending_alerts_enabled")
+        val SPENDING_ALERT_THRESHOLDS = stringPreferencesKey("spending_alert_thresholds_json")
+        val NOTIFIED_MONTH_KEY = stringPreferencesKey("notified_alert_month_key")
+        val NOTIFIED_THRESHOLDS = stringPreferencesKey("notified_alert_thresholds_json")
     }
 
     val bankSenders: Flow<List<String>> = context.dataStore.data.map { prefs ->
-        val raw = prefs[Keys.BANK_SENDERS]
-        if (raw.isNullOrBlank()) {
-            emptyList()
-        } else {
-            runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
-        }
+        decodeSenders(prefs[Keys.BANK_SENDERS])
     }
 
     val smsPatterns: Flow<List<SmsPattern>> = context.dataStore.data.map { prefs ->
-        val raw = prefs[Keys.SMS_PATTERNS]
-        if (raw.isNullOrBlank()) {
-            DefaultSmsPatterns.allDefaults
-        } else {
-            runCatching { json.decodeFromString<List<SmsPattern>>(raw) }
-                .getOrDefault(DefaultSmsPatterns.allDefaults)
-                .ifEmpty { DefaultSmsPatterns.allDefaults }
-        }
+        decodePatterns(prefs[Keys.SMS_PATTERNS])
     }
 
     val themeMode: Flow<ThemeMode> = context.dataStore.data.map { prefs ->
@@ -65,6 +74,42 @@ class PreferencesRepository(private val context: Context) {
 
     val usePersianDigits: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[Keys.PERSIAN_DIGITS] ?: true
+    }
+
+    val ignoredTransactionIds: Flow<Set<Long>> = context.dataStore.data.map { prefs ->
+        decodeLongSet(prefs[Keys.IGNORED_TX_IDS])
+    }
+
+    val spendingAlertsEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false
+    }
+
+    val spendingAlertThresholds: Flow<List<Long>> = context.dataStore.data.map { prefs ->
+        decodeLongList(prefs[Keys.SPENDING_ALERT_THRESHOLDS]).sorted()
+    }
+
+    suspend fun getNotifiedAlertState(): NotifiedAlertState {
+        val prefs = context.dataStore.data.first()
+        return NotifiedAlertState(
+            monthKey = prefs[Keys.NOTIFIED_MONTH_KEY].orEmpty(),
+            notifiedThresholds = decodeLongSet(prefs[Keys.NOTIFIED_THRESHOLDS])
+        )
+    }
+
+    suspend fun getBackgroundAlertSnapshot(): BackgroundAlertSnapshot {
+        val prefs = context.dataStore.data.first()
+        return BackgroundAlertSnapshot(
+            bankSenders = decodeSenders(prefs[Keys.BANK_SENDERS]),
+            smsPatterns = decodePatterns(prefs[Keys.SMS_PATTERNS]),
+            ignoredTransactionIds = decodeLongSet(prefs[Keys.IGNORED_TX_IDS]),
+            usePersianDigits = prefs[Keys.PERSIAN_DIGITS] ?: true,
+            alertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false,
+            thresholds = decodeLongList(prefs[Keys.SPENDING_ALERT_THRESHOLDS]).sorted(),
+            notifiedState = NotifiedAlertState(
+                monthKey = prefs[Keys.NOTIFIED_MONTH_KEY].orEmpty(),
+                notifiedThresholds = decodeLongSet(prefs[Keys.NOTIFIED_THRESHOLDS])
+            )
+        )
     }
 
     suspend fun saveBankSenders(senders: List<String>) {
@@ -89,5 +134,53 @@ class PreferencesRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.PERSIAN_DIGITS] = enabled
         }
+    }
+
+    suspend fun saveIgnoredTransactionIds(ids: Set<Long>) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.IGNORED_TX_IDS] = json.encodeToString(ids.toList())
+        }
+    }
+
+    suspend fun setSpendingAlertsEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SPENDING_ALERTS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveSpendingAlertThresholds(thresholds: List<Long>) {
+        val sortedUnique = thresholds.filter { it > 0L }.distinct().sorted()
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SPENDING_ALERT_THRESHOLDS] = json.encodeToString(sortedUnique)
+        }
+    }
+
+    suspend fun saveNotifiedAlertState(monthKey: String, notifiedThresholds: Set<Long>) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.NOTIFIED_MONTH_KEY] = monthKey
+            prefs[Keys.NOTIFIED_THRESHOLDS] = json.encodeToString(notifiedThresholds.toList())
+        }
+    }
+
+    private fun decodeSenders(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun decodePatterns(raw: String?): List<SmsPattern> {
+        if (raw.isNullOrBlank()) return DefaultSmsPatterns.allDefaults
+        return runCatching { json.decodeFromString<List<SmsPattern>>(raw) }
+            .getOrDefault(DefaultSmsPatterns.allDefaults)
+            .ifEmpty { DefaultSmsPatterns.allDefaults }
+    }
+
+    private fun decodeLongSet(raw: String?): Set<Long> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return runCatching { json.decodeFromString<List<Long>>(raw).toSet() }.getOrDefault(emptySet())
+    }
+
+    private fun decodeLongList(raw: String?): List<Long> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { json.decodeFromString<List<Long>>(raw) }.getOrDefault(emptyList())
     }
 }

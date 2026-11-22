@@ -3,15 +3,19 @@ package com.bankmanaging.app.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.bankmanaging.app.R
 import com.bankmanaging.app.data.PreferencesRepository
 import com.bankmanaging.app.data.SmsParser
 import com.bankmanaging.app.data.SmsRepository
+import com.bankmanaging.app.data.SpendingAlertNotifier
 import com.bankmanaging.app.data.ThemeMode
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.DefaultSmsPatterns
+import com.bankmanaging.app.model.PersianDate
 import com.bankmanaging.app.model.SmsPattern
 import com.bankmanaging.app.model.TransactionFilter
 import com.bankmanaging.app.model.TransactionKind
+import com.bankmanaging.app.ui.util.Formatters
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,58 +29,103 @@ data class BankUiState(
     val isLoading: Boolean = false,
     val allTransactions: List<BankTransaction> = emptyList(),
     val filteredTransactions: List<BankTransaction> = emptyList(),
+    val ignoredTransactionIds: Set<Long> = emptySet(),
+    val ignoredCountInFiltered: Int = 0,
     val totalIncome: Long = 0L,
     val totalOutcome: Long = 0L,
     val netFlow: Long = 0L,
     val latestBalance: Long? = null,
+    val currentMonthOutcome: Long = 0L,
     val availableBanks: List<String> = emptyList(),
     val availableTypes: List<String> = emptyList(),
-    val filter: TransactionFilter = TransactionFilter(),
+    val filter: TransactionFilter = TransactionFilter.currentMonthDefault(),
     val bankSenders: List<String> = emptyList(),
     val smsPatterns: List<SmsPattern> = DefaultSmsPatterns.allDefaults,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val usePersianDigits: Boolean = true,
+    val spendingAlertsEnabled: Boolean = false,
+    val spendingAlertThresholds: List<Long> = emptyList(),
     val snackbarMessage: String? = null
 )
 
 class BankViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val smsRepository = SmsRepository(application.applicationContext)
-    private val prefsRepository = PreferencesRepository(application.applicationContext)
+    private val appContext = application.applicationContext
+    private val smsRepository = SmsRepository(appContext)
+    private val prefsRepository = PreferencesRepository(appContext)
 
     private val _uiState = MutableStateFlow(
-        BankUiState(hasSmsPermission = smsRepository.hasSmsPermission())
+        BankUiState(
+            hasSmsPermission = smsRepository.hasSmsPermission(),
+            filter = TransactionFilter.currentMonthDefault()
+        )
     )
     val uiState: StateFlow<BankUiState> = _uiState.asStateFlow()
 
     init {
+        SpendingAlertNotifier.ensureChannel(appContext)
+
+        // Observe SMS source preferences (senders & patterns) -> re-read SMS inbox
         viewModelScope.launch {
             combine(
                 prefsRepository.bankSenders,
-                prefsRepository.smsPatterns,
+                prefsRepository.smsPatterns
+            ) { senders, patterns ->
+                senders to patterns
+            }.collect { (senders, patterns) ->
+                _uiState.update { current ->
+                    current.copy(
+                        bankSenders = senders,
+                        smsPatterns = patterns
+                    )
+                }
+                refreshTransactions(senders, patterns)
+            }
+        }
+
+        // Observe display, ignore list, and alert preferences -> instant recalculation
+        viewModelScope.launch {
+            combine(
                 prefsRepository.themeMode,
-                prefsRepository.usePersianDigits
-            ) { senders, patterns, themeMode, persianDigits ->
-                PrefsSnapshot(senders, patterns, themeMode, persianDigits)
+                prefsRepository.usePersianDigits,
+                prefsRepository.ignoredTransactionIds,
+                prefsRepository.spendingAlertsEnabled,
+                prefsRepository.spendingAlertThresholds
+            ) { themeMode, persianDigits, ignoredIds, alertsEnabled, thresholds ->
+                UiPrefsSnapshot(
+                    themeMode = themeMode,
+                    persianDigits = persianDigits,
+                    ignoredIds = ignoredIds,
+                    alertsEnabled = alertsEnabled,
+                    thresholds = thresholds
+                )
             }.collect { snap ->
                 _uiState.update { current ->
                     current.copy(
-                        bankSenders = snap.senders,
-                        smsPatterns = snap.patterns,
                         themeMode = snap.themeMode,
-                        usePersianDigits = snap.persianDigits
+                        usePersianDigits = snap.persianDigits,
+                        ignoredTransactionIds = snap.ignoredIds,
+                        spendingAlertsEnabled = snap.alertsEnabled,
+                        spendingAlertThresholds = snap.thresholds
                     )
                 }
-                refreshTransactions(snap.senders, snap.patterns)
+                val state = _uiState.value
+                applyTransactionsAndFilter(
+                    all = state.allTransactions,
+                    filter = state.filter,
+                    ignoredIds = snap.ignoredIds
+                )
+                evaluateSpendingAlertsIfNeeded()
             }
         }
     }
 
-    private data class PrefsSnapshot(
-        val senders: List<String>,
-        val patterns: List<SmsPattern>,
+    private data class UiPrefsSnapshot(
         val themeMode: ThemeMode,
-        val persianDigits: Boolean
+        val persianDigits: Boolean,
+        val ignoredIds: Set<Long>,
+        val alertsEnabled: Boolean,
+        val thresholds: List<Long>
     )
 
     fun onPermissionResult(granted: Boolean) {
@@ -103,38 +152,98 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val transactions = smsRepository.readBankTransactions(senders, patterns)
-            applyTransactionsAndFilter(transactions, _uiState.value.filter)
+            val latest = _uiState.value
+            applyTransactionsAndFilter(transactions, latest.filter, latest.ignoredTransactionIds)
+            evaluateSpendingAlertsIfNeeded()
         }
     }
 
     fun updateFilter(newFilter: TransactionFilter) {
-        applyTransactionsAndFilter(_uiState.value.allTransactions, newFilter)
+        val state = _uiState.value
+        applyTransactionsAndFilter(state.allTransactions, newFilter, state.ignoredTransactionIds)
     }
 
     fun updateSearchQuery(query: String) {
-        val updated = _uiState.value.filter.copy(searchQuery = query)
-        applyTransactionsAndFilter(_uiState.value.allTransactions, updated)
+        val state = _uiState.value
+        val updated = state.filter.copy(searchQuery = query)
+        applyTransactionsAndFilter(state.allTransactions, updated, state.ignoredTransactionIds)
+    }
+
+    fun selectCurrentMonth() {
+        val (start, end) = PersianDate.currentMonthRange()
+        val state = _uiState.value
+        val updated = state.filter.copy(fromDate = start, toDate = end)
+        applyTransactionsAndFilter(state.allTransactions, updated, state.ignoredTransactionIds)
+    }
+
+    fun selectPreviousMonth() {
+        val (start, end) = PersianDate.previousMonthRange()
+        val state = _uiState.value
+        val updated = state.filter.copy(fromDate = start, toDate = end)
+        applyTransactionsAndFilter(state.allTransactions, updated, state.ignoredTransactionIds)
+    }
+
+    fun selectAllMonths() {
+        val state = _uiState.value
+        val updated = state.filter.copy(fromDate = null, toDate = null)
+        applyTransactionsAndFilter(state.allTransactions, updated, state.ignoredTransactionIds)
     }
 
     fun resetFilter() {
-        applyTransactionsAndFilter(_uiState.value.allTransactions, TransactionFilter())
+        val state = _uiState.value
+        applyTransactionsAndFilter(state.allTransactions, TransactionFilter(), state.ignoredTransactionIds)
+    }
+
+    fun toggleIgnoreTransaction(transactionId: Long) {
+        val currentIgnored = _uiState.value.ignoredTransactionIds
+        val nowIgnored = transactionId !in currentIgnored
+        val updated = if (nowIgnored) {
+            currentIgnored + transactionId
+        } else {
+            currentIgnored - transactionId
+        }
+        viewModelScope.launch {
+            prefsRepository.saveIgnoredTransactionIds(updated)
+            val msg = appContext.getString(
+                if (nowIgnored) R.string.tx_ignored_snackbar else R.string.tx_restored_snackbar
+            )
+            showSnackbar(msg)
+        }
     }
 
     private fun applyTransactionsAndFilter(
         all: List<BankTransaction>,
-        filter: TransactionFilter
+        filter: TransactionFilter,
+        ignoredIds: Set<Long>
     ) {
         val filtered = filterTransactions(all, filter)
         var sumIncome = 0L
         var sumOutcome = 0L
+        var ignoredInFiltered = 0
+
         for (tx in filtered) {
+            if (tx.id in ignoredIds) {
+                ignoredInFiltered++
+                continue
+            }
             when (tx.kind) {
                 TransactionKind.INCOME -> sumIncome += tx.amountToman
                 TransactionKind.OUTCOME -> sumOutcome += tx.amountToman
                 TransactionKind.OTHER -> Unit
             }
         }
-        val latestBalance = filtered.firstOrNull { it.balanceToman != null }?.balanceToman
+
+        val latestBalance = filtered
+            .firstOrNull { it.id !in ignoredIds && it.balanceToman != null }
+            ?.balanceToman
+
+        val (monthStart, monthEnd) = PersianDate.currentMonthRange()
+        val currentMonthOutcome = all
+            .asSequence()
+            .filter { it.id !in ignoredIds }
+            .filter { it.kind == TransactionKind.OUTCOME }
+            .filter { it.persianDate >= monthStart && it.persianDate <= monthEnd }
+            .sumOf { it.amountToman }
 
         val banks = all.map { it.bankName }.filter { it.isNotBlank() }.distinct().sorted()
         val types = all.map { it.type }.filter { it.isNotBlank() }.distinct().sorted()
@@ -144,14 +253,101 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
                 isLoading = false,
                 allTransactions = all,
                 filteredTransactions = filtered,
+                ignoredCountInFiltered = ignoredInFiltered,
                 totalIncome = sumIncome,
                 totalOutcome = sumOutcome,
                 netFlow = sumIncome - sumOutcome,
                 latestBalance = latestBalance,
+                currentMonthOutcome = currentMonthOutcome,
                 availableBanks = banks,
                 availableTypes = types,
                 filter = filter
             )
+        }
+    }
+
+    private fun evaluateSpendingAlertsIfNeeded() {
+        val state = _uiState.value
+        if (!state.spendingAlertsEnabled || state.spendingAlertThresholds.isEmpty()) return
+
+        viewModelScope.launch {
+            val notifiedState = prefsRepository.getNotifiedAlertState()
+            val today = PersianDate.today()
+            val updated = SpendingAlertNotifier.evaluateAndNotify(
+                context = appContext,
+                currentMonthOutcome = state.currentMonthOutcome,
+                monthLabel = today.formatMonthYear(state.usePersianDigits),
+                currentMonthKey = today.yearMonthKey(),
+                alertsEnabled = state.spendingAlertsEnabled,
+                thresholds = state.spendingAlertThresholds,
+                notifiedState = notifiedState,
+                persianDigits = state.usePersianDigits
+            )
+            if (updated != null) {
+                prefsRepository.saveNotifiedAlertState(
+                    monthKey = updated.monthKey,
+                    notifiedThresholds = updated.notifiedThresholds
+                )
+            }
+        }
+    }
+
+    fun setSpendingAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepository.setSpendingAlertsEnabled(enabled)
+            if (enabled) {
+                showSnackbar("هشدار سقف هزینه ماهانه فعال شد.")
+            } else {
+                showSnackbar("هشدار سقف هزینه ماهانه غیرفعال شد.")
+            }
+        }
+    }
+
+    fun addSpendingThreshold(rawDigits: String): String? {
+        val amount = Formatters.parseOptionalLong(rawDigits)
+        if (amount == null || amount <= 0L) {
+            return "لطفاً مبلغ معتبر (بزرگ‌تر از صفر) وارد کنید."
+        }
+        val existing = _uiState.value.spendingAlertThresholds
+        if (amount in existing) {
+            return "این مبلغ قبلاً در لیست هشدارها ثبت شده است."
+        }
+        val updated = (existing + amount).sorted()
+        viewModelScope.launch {
+            prefsRepository.saveSpendingAlertThresholds(updated)
+            val formatted = Formatters.formatToman(amount, _uiState.value.usePersianDigits)
+            showSnackbar("آستانه هشدار «$formatted» اضافه شد.")
+        }
+        return null
+    }
+
+    fun removeSpendingThreshold(amount: Long) {
+        val updated = _uiState.value.spendingAlertThresholds.filterNot { it == amount }
+        viewModelScope.launch {
+            prefsRepository.saveSpendingAlertThresholds(updated)
+            val notified = prefsRepository.getNotifiedAlertState()
+            if (amount in notified.notifiedThresholds) {
+                prefsRepository.saveNotifiedAlertState(
+                    monthKey = notified.monthKey,
+                    notifiedThresholds = notified.notifiedThresholds - amount
+                )
+            }
+            val formatted = Formatters.formatToman(amount, _uiState.value.usePersianDigits)
+            showSnackbar("آستانه «$formatted» حذف شد.")
+        }
+    }
+
+    fun testSpendingAlertNotification() {
+        val state = _uiState.value
+        val sent = SpendingAlertNotifier.postTestNotification(
+            context = appContext,
+            currentMonthOutcome = state.currentMonthOutcome,
+            persianDigits = state.usePersianDigits
+        )
+        if (sent) {
+            showSnackbar("نوتیفیکیشن تست ارسال شد.")
+        } else {
+            showSnackbar(appContext.getString(R.string.alerts_permission_denied))
         }
     }
 

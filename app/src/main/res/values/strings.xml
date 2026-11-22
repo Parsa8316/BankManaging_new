@@ -137,4 +137,44 @@
     <string name="datepicker_cancel">انصراف</string>
     <string name="datepicker_clear">حذف تاریخ</string>
     <string name="datepicker_today">امروز</string>
+
+    <!-- Ignore Transaction -->
+    <string name="tx_ignored_badge">نادیده گرفته شده</string>
+    <string name="detail_ignore_transaction">نادیده گرفتن تراکنش</string>
+    <string name="detail_restore_transaction">بازگردانی به محاسبات</string>
+    <string name="detail_ignored_hint">این تراکنش نادیده گرفته شده و در مجموع واریزی، برداشت و هشدارها محاسبه نمی‌شود.</string>
+    <string name="tx_ignored_snackbar">تراکنش نادیده گرفته شد و از محاسبات حذف شد.</string>
+    <string name="tx_restored_snackbar">تراکنش به محاسبات بازگردانده شد.</string>
+    <string name="dashboard_ignored_count">%1$s مورد نادیده گرفته شده</string>
+
+    <!-- Period Presets -->
+    <string name="period_current_month">ماه جاری</string>
+    <string name="period_previous_month">ماه قبل</string>
+    <string name="period_all_months">همه ماه‌ها</string>
+
+    <!-- Collapsible Auto-Filter -->
+    <string name="filter_live_hint">فیلترها به‌صورت خودکار و آنی اعمال می‌شوند</string>
+    <string name="filter_expand_all">باز کردن همه</string>
+    <string name="filter_collapse_all">بستن همه</string>
+    <string name="filter_view_results">مشاهده تراکنش‌ها (%1$s)</string>
+    <string name="filter_section_all">همه موارد</string>
+
+    <!-- Spending Alert Notifications -->
+    <string name="alerts_card_title">هشدار سقف هزینه‌های ماهانه</string>
+    <string name="alerts_card_subtitle">با عبور مجموع هزینه‌های ماه جاری از هر مبلغ تعیین‌شده، نوتیفیکیشن هشدار ارسال می‌شود.</string>
+    <string name="alerts_enable_label">فعال‌سازی نوتیفیکیشن هشدار هزینه</string>
+    <string name="alerts_current_month_spend">هزینه ماه جاری (%1$s):</string>
+    <string name="alerts_threshold_input_hint">مبلغ آستانه هشدار (تومان)</string>
+    <string name="alerts_add_threshold">افزودن مبلغ</string>
+    <string name="alerts_thresholds_empty">هنوز مبلغی تعریف نشده است. می‌توانید چند مبلغ مختلف (مثلاً ۵ میلیون، ۱۰ میلیون و…) اضافه کنید.</string>
+    <string name="alerts_threshold_exceeded">از این سقف عبور شده</string>
+    <string name="alerts_threshold_remaining">باقی‌مانده: %1$s</string>
+    <string name="alerts_test_button">تست نوتیفیکیشن</string>
+    <string name="alerts_permission_denied">برای نمایش هشدار، دسترسی نوتیفیکیشن را در تنظیمات گوشی فعال کنید.</string>
+    <string name="alerts_channel_name">هشدار سقف هزینه‌های ماهانه</string>
+    <string name="alerts_channel_desc">اعلان هنگام عبور مجموع برداشت‌های ماه جاری از مبالغ تعیین‌شده</string>
+    <string name="alerts_notification_title">هشدار سقف هزینه ماهانه</string>
+    <string name="alerts_notification_body">هزینه‌های %1$s به %2$s رسید و از مبلغ تعیین‌شده (%3$s) بیشتر شد.</string>
+    <string name="alerts_test_notification_title">تست هشدار مدیریت بانک</string>
+    <string name="alerts_test_notification_body">نوتیفیکیشن‌های هشدار هزینه ماهانه به‌درستی فعال هستند. هزینه فعلی ماه جاری: %1$s</string>
 </resources>
