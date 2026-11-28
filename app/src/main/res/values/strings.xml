@@ -177,4 +177,14 @@
     <string name="alerts_notification_body">هزینه‌های %1$s به %2$s رسید و از مبلغ تعیین‌شده (%3$s) بیشتر شد.</string>
     <string name="alerts_test_notification_title">تست هشدار مدیریت بانک</string>
     <string name="alerts_test_notification_body">نوتیفیکیشن‌های هشدار هزینه ماهانه به‌درستی فعال هستند. هزینه فعلی ماه جاری: %1$s</string>
+
+    <!-- Expense Pie Chart -->
+    <string name="chart_expense_title">توزیع هزینه‌ها بر اساس دسته‌بندی</string>
+    <string name="chart_expense_subtitle">برای مشاهده جزئیات، روی هر بخش نمودار ضربه بزنید</string>
+    <string name="chart_total_expense">مجموع هزینه</string>
+    <string name="chart_other_categories">سایر هزینه‌ها</string>
+    <string name="chart_empty_state">در این بازه هزینه‌ای برای نمایش در نمودار ثبت نشده است.</string>
+    <string name="chart_category_count">%1$s دسته‌بندی</string>
+    <string name="chart_tx_count_short">%1$s مورد</string>
+    <string name="settings_app_version">نسخه %1$s</string>
 </resources>

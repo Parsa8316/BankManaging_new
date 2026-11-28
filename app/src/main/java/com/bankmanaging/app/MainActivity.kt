@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.ReceiptLong
@@ -39,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -51,7 +55,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -65,22 +68,21 @@ import com.bankmanaging.app.ui.screens.SettingsScreen
 import com.bankmanaging.app.ui.theme.BankManagingTheme
 import com.bankmanaging.app.ui.util.Formatters
 import com.bankmanaging.app.viewmodel.BankViewModel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
 @Serializable
-data object DashboardRoute
-
-@Serializable
-data object FilterRoute
-
-@Serializable
-data object SettingsRoute
+data object MainTabsRoute
 
 @Serializable
 data class PatternEditorRoute(val patternId: String? = null)
 
+private const val PAGE_DASHBOARD = 0
+private const val PAGE_FILTER = 1
+private const val PAGE_SETTINGS = 2
+
 private data class TopLevelDestination(
-    val route: Any,
+    val pageIndex: Int,
     val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
@@ -109,9 +111,11 @@ fun BankManagingApp(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
+    val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val notifDeniedMessage = stringResource(R.string.alerts_permission_denied)
 
+    val pagerState = rememberPagerState(initialPage = PAGE_DASHBOARD, pageCount = { 3 })
     var pendingNotificationAction by remember { mutableStateOf<PendingNotificationAction?>(null) }
 
     val smsPermissionsLauncher = rememberLauncherForActivityResult(
@@ -147,21 +151,21 @@ fun BankManagingApp(
     val destinations = remember {
         listOf(
             TopLevelDestination(
-                route = DashboardRoute,
+                pageIndex = PAGE_DASHBOARD,
                 labelRes = R.string.nav_transactions,
                 selectedIcon = Icons.Rounded.ReceiptLong,
                 unselectedIcon = Icons.Outlined.ReceiptLong,
                 tag = "nav_dashboard"
             ),
             TopLevelDestination(
-                route = FilterRoute,
+                pageIndex = PAGE_FILTER,
                 labelRes = R.string.nav_filter,
                 selectedIcon = Icons.Rounded.FilterList,
                 unselectedIcon = Icons.Outlined.FilterList,
                 tag = "nav_filter"
             ),
             TopLevelDestination(
-                route = SettingsRoute,
+                pageIndex = PAGE_SETTINGS,
                 labelRes = R.string.nav_settings,
                 selectedIcon = Icons.Rounded.Settings,
                 unselectedIcon = Icons.Outlined.Settings,
@@ -174,13 +178,12 @@ fun BankManagingApp(
     val currentDestination = navBackStackEntry?.destination
     val isPatternEditor = currentDestination?.hasRoute<PatternEditorRoute>() == true
 
-    fun navigateTopLevel(route: Any) {
-        navController.navigate(route) {
-            popUpTo(navController.graph.findStartDestination().id) {
-                saveState = true
-            }
-            launchSingleTop = true
-            restoreState = true
+    fun navigateToPage(pageIndex: Int) {
+        if (isPatternEditor) {
+            navController.popBackStack()
+        }
+        coroutineScope.launch {
+            pagerState.animateScrollToPage(pageIndex)
         }
     }
 
@@ -192,6 +195,13 @@ fun BankManagingApp(
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             block()
+        }
+    }
+
+    // Pressing Back on Filter or Settings returns to Dashboard tab
+    BackHandler(enabled = !isPatternEditor && pagerState.currentPage != PAGE_DASHBOARD) {
+        coroutineScope.launch {
+            pagerState.animateScrollToPage(PAGE_DASHBOARD)
         }
     }
 
@@ -209,15 +219,10 @@ fun BankManagingApp(
                                 containerColor = MaterialTheme.colorScheme.surface
                             ) {
                                 destinations.forEach { dest ->
-                                    val selected = when (dest.route) {
-                                        is DashboardRoute -> currentDestination?.hasRoute<DashboardRoute>() == true
-                                        is FilterRoute -> currentDestination?.hasRoute<FilterRoute>() == true
-                                        is SettingsRoute -> currentDestination?.hasRoute<SettingsRoute>() == true
-                                        else -> false
-                                    }
+                                    val selected = pagerState.currentPage == dest.pageIndex
                                     NavigationBarItem(
                                         selected = selected,
-                                        onClick = { navigateTopLevel(dest.route) },
+                                        onClick = { navigateToPage(dest.pageIndex) },
                                         icon = {
                                             DestinationIcon(
                                                 dest = dest,
@@ -244,15 +249,10 @@ fun BankManagingApp(
                                 containerColor = MaterialTheme.colorScheme.surface
                             ) {
                                 destinations.forEach { dest ->
-                                    val selected = when (dest.route) {
-                                        is DashboardRoute -> currentDestination?.hasRoute<DashboardRoute>() == true
-                                        is FilterRoute -> currentDestination?.hasRoute<FilterRoute>() == true
-                                        is SettingsRoute -> currentDestination?.hasRoute<SettingsRoute>() == true
-                                        else -> false
-                                    }
+                                    val selected = pagerState.currentPage == dest.pageIndex
                                     NavigationRailItem(
                                         selected = selected,
-                                        onClick = { navigateTopLevel(dest.route) },
+                                        onClick = { navigateToPage(dest.pageIndex) },
                                         icon = {
                                             DestinationIcon(
                                                 dest = dest,
@@ -270,84 +270,96 @@ fun BankManagingApp(
 
                         NavHost(
                             navController = navController,
-                            startDestination = DashboardRoute,
+                            startDestination = MainTabsRoute,
                             modifier = Modifier.weight(1f)
                         ) {
-                            composable<DashboardRoute> {
-                                DashboardScreen(
-                                    uiState = uiState,
-                                    onRequestSmsPermission = {
-                                        smsPermissionsLauncher.launch(
-                                            arrayOf(
-                                                Manifest.permission.READ_SMS,
-                                                Manifest.permission.RECEIVE_SMS
+                            composable<MainTabsRoute> {
+                                HorizontalPager(
+                                    state = pagerState,
+                                    beyondViewportPageCount = 1,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag("main_horizontal_pager")
+                                ) { page ->
+                                    when (page) {
+                                        PAGE_DASHBOARD -> {
+                                            DashboardScreen(
+                                                uiState = uiState,
+                                                onRequestSmsPermission = {
+                                                    smsPermissionsLauncher.launch(
+                                                        arrayOf(
+                                                            Manifest.permission.READ_SMS,
+                                                            Manifest.permission.RECEIVE_SMS
+                                                        )
+                                                    )
+                                                },
+                                                onRefresh = { viewModel.refreshTransactions() },
+                                                onSearchChange = { viewModel.updateSearchQuery(it) },
+                                                onClearFilters = { viewModel.resetFilter() },
+                                                onSelectCurrentMonth = { viewModel.selectCurrentMonth() },
+                                                onSelectPreviousMonth = { viewModel.selectPreviousMonth() },
+                                                onSelectAllMonths = { viewModel.selectAllMonths() },
+                                                onToggleIgnoreTransaction = { viewModel.toggleIgnoreTransaction(it) },
+                                                onOpenFilter = { navigateToPage(PAGE_FILTER) },
+                                                onOpenSettings = { navigateToPage(PAGE_SETTINGS) },
+                                                onAnalyzeSingleSms = { sms, sender ->
+                                                    viewModel.analyzeMessageWithActivePatterns(sms, sender)
+                                                },
+                                                onShowMessage = { viewModel.showSnackbar(it) }
                                             )
-                                        )
-                                    },
-                                    onRefresh = { viewModel.refreshTransactions() },
-                                    onSearchChange = { viewModel.updateSearchQuery(it) },
-                                    onClearFilters = { viewModel.resetFilter() },
-                                    onSelectCurrentMonth = { viewModel.selectCurrentMonth() },
-                                    onSelectPreviousMonth = { viewModel.selectPreviousMonth() },
-                                    onSelectAllMonths = { viewModel.selectAllMonths() },
-                                    onToggleIgnoreTransaction = { viewModel.toggleIgnoreTransaction(it) },
-                                    onOpenFilter = { navigateTopLevel(FilterRoute) },
-                                    onOpenSettings = { navigateTopLevel(SettingsRoute) },
-                                    onAnalyzeSingleSms = { sms, sender ->
-                                        viewModel.analyzeMessageWithActivePatterns(sms, sender)
-                                    },
-                                    onShowMessage = { viewModel.showSnackbar(it) }
-                                )
-                            }
-
-                            composable<FilterRoute> {
-                                FilterScreen(
-                                    uiState = uiState,
-                                    onFilterChange = { newFilter ->
-                                        viewModel.updateFilter(newFilter)
-                                    },
-                                    onResetFilter = { viewModel.resetFilter() },
-                                    onViewResults = { navigateTopLevel(DashboardRoute) }
-                                )
-                            }
-
-                            composable<SettingsRoute> {
-                                SettingsScreen(
-                                    uiState = uiState,
-                                    onAddSender = { viewModel.addBankSender(it) },
-                                    onDeleteSender = { viewModel.removeBankSender(it) },
-                                    onTogglePattern = { id, enabled -> viewModel.togglePatternEnabled(id, enabled) },
-                                    onAddNewPattern = {
-                                        navController.navigate(PatternEditorRoute(patternId = null))
-                                    },
-                                    onEditPattern = { id ->
-                                        navController.navigate(PatternEditorRoute(patternId = id))
-                                    },
-                                    onDuplicatePattern = { pattern ->
-                                        val copy = viewModel.duplicatePattern(pattern)
-                                        navController.navigate(PatternEditorRoute(patternId = copy.id))
-                                    },
-                                    onDeletePattern = { viewModel.deletePattern(it) },
-                                    onResetDefaultPatterns = { viewModel.resetDefaultPatterns() },
-                                    onThemeModeChange = { viewModel.setThemeMode(it) },
-                                    onPersianDigitsChange = { viewModel.setUsePersianDigits(it) },
-                                    onSpendingAlertsToggle = { enable ->
-                                        if (enable) {
-                                            requestNotificationOrRun(PendingNotificationAction.ENABLE_ALERTS) {
-                                                viewModel.setSpendingAlertsEnabled(true)
-                                            }
-                                        } else {
-                                            viewModel.setSpendingAlertsEnabled(false)
                                         }
-                                    },
-                                    onAddSpendingThreshold = { viewModel.addSpendingThreshold(it) },
-                                    onRemoveSpendingThreshold = { viewModel.removeSpendingThreshold(it) },
-                                    onTestSpendingAlert = {
-                                        requestNotificationOrRun(PendingNotificationAction.TEST_ALERT) {
-                                            viewModel.testSpendingAlertNotification()
+
+                                        PAGE_FILTER -> {
+                                            FilterScreen(
+                                                uiState = uiState,
+                                                onFilterChange = { newFilter ->
+                                                    viewModel.updateFilter(newFilter)
+                                                },
+                                                onResetFilter = { viewModel.resetFilter() },
+                                                onViewResults = { navigateToPage(PAGE_DASHBOARD) }
+                                            )
+                                        }
+
+                                        PAGE_SETTINGS -> {
+                                            SettingsScreen(
+                                                uiState = uiState,
+                                                onAddSender = { viewModel.addBankSender(it) },
+                                                onDeleteSender = { viewModel.removeBankSender(it) },
+                                                onTogglePattern = { id, enabled -> viewModel.togglePatternEnabled(id, enabled) },
+                                                onAddNewPattern = {
+                                                    navController.navigate(PatternEditorRoute(patternId = null))
+                                                },
+                                                onEditPattern = { id ->
+                                                    navController.navigate(PatternEditorRoute(patternId = id))
+                                                },
+                                                onDuplicatePattern = { pattern ->
+                                                    val copy = viewModel.duplicatePattern(pattern)
+                                                    navController.navigate(PatternEditorRoute(patternId = copy.id))
+                                                },
+                                                onDeletePattern = { viewModel.deletePattern(it) },
+                                                onResetDefaultPatterns = { viewModel.resetDefaultPatterns() },
+                                                onThemeModeChange = { viewModel.setThemeMode(it) },
+                                                onPersianDigitsChange = { viewModel.setUsePersianDigits(it) },
+                                                onSpendingAlertsToggle = { enable ->
+                                                    if (enable) {
+                                                        requestNotificationOrRun(PendingNotificationAction.ENABLE_ALERTS) {
+                                                            viewModel.setSpendingAlertsEnabled(true)
+                                                        }
+                                                    } else {
+                                                        viewModel.setSpendingAlertsEnabled(false)
+                                                    }
+                                                },
+                                                onAddSpendingThreshold = { viewModel.addSpendingThreshold(it) },
+                                                onRemoveSpendingThreshold = { viewModel.removeSpendingThreshold(it) },
+                                                onTestSpendingAlert = {
+                                                    requestNotificationOrRun(PendingNotificationAction.TEST_ALERT) {
+                                                        viewModel.testSpendingAlertNotification()
+                                                    }
+                                                }
+                                            )
                                         }
                                     }
-                                )
+                                }
                             }
 
                             composable<PatternEditorRoute> { entry ->
@@ -385,7 +397,7 @@ private fun DestinationIcon(
 ) {
     val iconVector = if (selected) dest.selectedIcon else dest.unselectedIcon
     val label = stringResource(dest.labelRes)
-    if (dest.route is FilterRoute && activeFilterCount > 0) {
+    if (dest.pageIndex == PAGE_FILTER && activeFilterCount > 0) {
         BadgedBox(
             badge = {
                 Badge {

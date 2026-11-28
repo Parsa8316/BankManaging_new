@@ -66,6 +66,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.bankmanaging.app.BuildConfig
 import com.bankmanaging.app.R
 import com.bankmanaging.app.data.ThemeMode
 import com.bankmanaging.app.model.CurrencyUnit
@@ -364,7 +365,21 @@ fun SettingsScreen(
             }
 
             item(key = "bottom_space") {
-                Spacer(Modifier.height(16.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, bottom = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.settings_app_version,
+                            Formatters.formatDigits(BuildConfig.VERSION_NAME, uiState.usePersianDigits)
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

@@ -83,6 +83,7 @@ import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.PersianDate
 import com.bankmanaging.app.model.TransactionFilter
 import com.bankmanaging.app.model.TransactionKind
+import com.bankmanaging.app.ui.components.ExpensePieChartCard
 import com.bankmanaging.app.ui.components.TransactionDetailSheet
 import com.bankmanaging.app.ui.theme.LocalFinancialColors
 import com.bankmanaging.app.ui.util.Formatters
@@ -154,6 +155,14 @@ fun DashboardScreen(
                     onSelectCurrentMonth = onSelectCurrentMonth,
                     onSelectPreviousMonth = onSelectPreviousMonth,
                     onSelectAllMonths = onSelectAllMonths
+                )
+            }
+
+            item(key = "expense_pie_chart") {
+                ExpensePieChartCard(
+                    slices = uiState.expenseBreakdown,
+                    totalOutcome = uiState.totalOutcome,
+                    persianDigits = uiState.usePersianDigits
                 )
             }
 

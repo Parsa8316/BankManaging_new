@@ -24,6 +24,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+data class ExpenseCategorySlice(
+    val category: String,
+    val amountToman: Long,
+    val count: Int,
+    val percentage: Float
+)
+
 data class BankUiState(
     val hasSmsPermission: Boolean = false,
     val isLoading: Boolean = false,
@@ -36,6 +43,7 @@ data class BankUiState(
     val netFlow: Long = 0L,
     val latestBalance: Long? = null,
     val currentMonthOutcome: Long = 0L,
+    val expenseBreakdown: List<ExpenseCategorySlice> = emptyList(),
     val availableBanks: List<String> = emptyList(),
     val availableTypes: List<String> = emptyList(),
     val filter: TransactionFilter = TransactionFilter.currentMonthDefault(),
@@ -247,6 +255,7 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
         val banks = all.map { it.bankName }.filter { it.isNotBlank() }.distinct().sorted()
         val types = all.map { it.type }.filter { it.isNotBlank() }.distinct().sorted()
+        val expenseBreakdown = computeExpenseBreakdown(filtered, ignoredIds, sumOutcome)
 
         _uiState.update {
             it.copy(
@@ -259,11 +268,49 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
                 netFlow = sumIncome - sumOutcome,
                 latestBalance = latestBalance,
                 currentMonthOutcome = currentMonthOutcome,
+                expenseBreakdown = expenseBreakdown,
                 availableBanks = banks,
                 availableTypes = types,
                 filter = filter
             )
         }
+    }
+
+    private fun computeExpenseBreakdown(
+        filtered: List<BankTransaction>,
+        ignoredIds: Set<Long>,
+        totalOutcome: Long
+    ): List<ExpenseCategorySlice> {
+        if (totalOutcome <= 0L) return emptyList()
+
+        val grouped = filtered
+            .asSequence()
+            .filter { it.id !in ignoredIds && it.kind == TransactionKind.OUTCOME && it.amountToman > 0L }
+            .groupBy { it.type.trim().ifBlank { "برداشت" } }
+            .map { (category, list) ->
+                val sum = list.sumOf { it.amountToman }
+                ExpenseCategorySlice(
+                    category = category,
+                    amountToman = sum,
+                    count = list.size,
+                    percentage = (sum.toFloat() / totalOutcome.toFloat()).coerceIn(0f, 1f)
+                )
+            }
+            .sortedByDescending { it.amountToman }
+
+        if (grouped.size <= 6) return grouped
+
+        val topFive = grouped.take(5)
+        val remainder = grouped.drop(5)
+        val otherSum = remainder.sumOf { it.amountToman }
+        val otherCount = remainder.sumOf { it.count }
+        val otherSlice = ExpenseCategorySlice(
+            category = appContext.getString(R.string.chart_other_categories),
+            amountToman = otherSum,
+            count = otherCount,
+            percentage = (otherSum.toFloat() / totalOutcome.toFloat()).coerceIn(0f, 1f)
+        )
+        return topFive + otherSlice
     }
 
     private fun evaluateSpendingAlertsIfNeeded() {
