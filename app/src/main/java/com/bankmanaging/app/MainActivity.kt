@@ -61,6 +61,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.bankmanaging.app.data.SpendingAlertNotifier
+import com.bankmanaging.app.ui.scene3d.Scene3DStudioScreen
 import com.bankmanaging.app.ui.screens.DashboardScreen
 import com.bankmanaging.app.ui.screens.FilterScreen
 import com.bankmanaging.app.ui.screens.PatternEditorScreen
@@ -76,6 +77,9 @@ data object MainTabsRoute
 
 @Serializable
 data class PatternEditorRoute(val patternId: String? = null)
+
+@Serializable
+data object Scene3DRoute
 
 private const val PAGE_DASHBOARD = 0
 private const val PAGE_FILTER = 1
@@ -177,9 +181,11 @@ fun BankManagingApp(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val isPatternEditor = currentDestination?.hasRoute<PatternEditorRoute>() == true
+    val isScene3D = currentDestination?.hasRoute<Scene3DRoute>() == true
+    val hideChrome = isPatternEditor || isScene3D
 
     fun navigateToPage(pageIndex: Int) {
-        if (isPatternEditor) {
+        if (hideChrome) {
             navController.popBackStack()
         }
         coroutineScope.launch {
@@ -199,7 +205,7 @@ fun BankManagingApp(
     }
 
     // Pressing Back on Filter or Settings returns to Dashboard tab
-    BackHandler(enabled = !isPatternEditor && pagerState.currentPage != PAGE_DASHBOARD) {
+    BackHandler(enabled = !hideChrome && pagerState.currentPage != PAGE_DASHBOARD) {
         coroutineScope.launch {
             pagerState.animateScrollToPage(PAGE_DASHBOARD)
         }
@@ -211,10 +217,10 @@ fun BankManagingApp(
                 val useNavigationRail = maxWidth >= 600.dp
 
                 Scaffold(
-                    contentWindowInsets = WindowInsets.safeDrawing,
+                    contentWindowInsets = if (isScene3D) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
-                        if (!useNavigationRail && !isPatternEditor) {
+                        if (!useNavigationRail && !hideChrome) {
                             NavigationBar(
                                 containerColor = MaterialTheme.colorScheme.surface
                             ) {
@@ -244,7 +250,7 @@ fun BankManagingApp(
                             .fillMaxSize()
                             .padding(innerPadding)
                     ) {
-                        if (useNavigationRail && !isPatternEditor) {
+                        if (useNavigationRail && !hideChrome) {
                             NavigationRail(
                                 containerColor = MaterialTheme.colorScheme.surface
                             ) {
@@ -300,6 +306,7 @@ fun BankManagingApp(
                                                 onSelectPreviousMonth = { viewModel.selectPreviousMonth() },
                                                 onSelectAllMonths = { viewModel.selectAllMonths() },
                                                 onToggleIgnoreTransaction = { viewModel.toggleIgnoreTransaction(it) },
+                                                onOpen3DStudio = { navController.navigate(Scene3DRoute) },
                                                 onOpenFilter = { navigateToPage(PAGE_FILTER) },
                                                 onOpenSettings = { navigateToPage(PAGE_SETTINGS) },
                                                 onAnalyzeSingleSms = { sms, sender ->
@@ -377,6 +384,13 @@ fun BankManagingApp(
                                         viewModel.saveSmsPattern(pattern)
                                         navController.popBackStack()
                                     },
+                                    onBack = { navController.popBackStack() }
+                                )
+                            }
+
+                            composable<Scene3DRoute> {
+                                Scene3DStudioScreen(
+                                    uiState = uiState,
                                     onBack = { navController.popBackStack() }
                                 )
                             }

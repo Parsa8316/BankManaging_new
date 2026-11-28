@@ -187,4 +187,16 @@
     <string name="chart_category_count">%1$s دسته‌بندی</string>
     <string name="chart_tx_count_short">%1$s مورد</string>
     <string name="settings_app_version">نسخه %1$s</string>
+
+    <!-- 3D Interactive Studio Scenes -->
+    <string name="scene3d_open_button">صحنه سه‌بعدی</string>
+    <string name="scene3d_title">استودیو سه‌بعدی مالی</string>
+    <string name="scene3d_hint">برای چرخش بکشید • برای بزرگنمایی دو انگشت بکشید</string>
+    <string name="scene3d_tab_card">کارت فلزی</string>
+    <string name="scene3d_tab_towers">برج هزینه‌ها</string>
+    <string name="scene3d_tab_vault">گاوصندوق تراز</string>
+    <string name="scene3d_auto_rotate">چرخش خودکار</string>
+    <string name="scene3d_reset_camera">بازنشانی زاویه</string>
+    <string name="scene3d_toggle_dock">نمایش یا مخفی‌سازی کنترل‌ها</string>
+    <string name="scene3d_sample_preview">نمایش نمونه (با ثبت تراکنش‌ها به‌روز می‌شود)</string>
 </resources>

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,10 +60,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +81,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.Canvas
 import com.bankmanaging.app.R
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.DefaultSmsPatterns
@@ -85,6 +90,12 @@ import com.bankmanaging.app.model.TransactionFilter
 import com.bankmanaging.app.model.TransactionKind
 import com.bankmanaging.app.ui.components.ExpensePieChartCard
 import com.bankmanaging.app.ui.components.TransactionDetailSheet
+import com.bankmanaging.app.ui.scene3d.Camera3D
+import com.bankmanaging.app.ui.scene3d.Material3D
+import com.bankmanaging.app.ui.scene3d.MeshBuilder
+import com.bankmanaging.app.ui.scene3d.Scene3DRenderer.renderMesh
+import com.bankmanaging.app.ui.scene3d.StudioLighting
+import com.bankmanaging.app.ui.scene3d.Vec3
 import com.bankmanaging.app.ui.theme.LocalFinancialColors
 import com.bankmanaging.app.ui.util.Formatters
 import com.bankmanaging.app.viewmodel.BankUiState
@@ -100,6 +111,7 @@ fun DashboardScreen(
     onSelectPreviousMonth: () -> Unit,
     onSelectAllMonths: () -> Unit,
     onToggleIgnoreTransaction: (Long) -> Unit,
+    onOpen3DStudio: () -> Unit,
     onOpenFilter: () -> Unit,
     onOpenSettings: () -> Unit,
     onAnalyzeSingleSms: (String, String) -> BankTransaction,
@@ -127,6 +139,7 @@ fun DashboardScreen(
                     transactionCount = uiState.filteredTransactions.size,
                     ignoredCount = uiState.ignoredCountInFiltered,
                     persianDigits = uiState.usePersianDigits,
+                    onOpen3DStudio = onOpen3DStudio,
                     onAnalyzeClick = { showQuickAnalyzer = true },
                     onRefreshClick = onRefresh
                 )
@@ -144,7 +157,8 @@ fun DashboardScreen(
                     totalOutcome = uiState.totalOutcome,
                     netFlow = uiState.netFlow,
                     latestBalance = uiState.latestBalance,
-                    persianDigits = uiState.usePersianDigits
+                    persianDigits = uiState.usePersianDigits,
+                    onOpen3DStudio = onOpen3DStudio
                 )
             }
 
@@ -248,6 +262,7 @@ private fun DashboardTopHeader(
     transactionCount: Int,
     ignoredCount: Int,
     persianDigits: Boolean,
+    onOpen3DStudio: () -> Unit,
     onAnalyzeClick: () -> Unit,
     onRefreshClick: () -> Unit
 ) {
@@ -282,7 +297,17 @@ private fun DashboardTopHeader(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            IconButton(
+                onClick = onOpen3DStudio,
+                modifier = Modifier.testTag("dashboard_3d_studio_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ViewInAr,
+                    contentDescription = stringResource(R.string.scene3d_open_button),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
             IconButton(
                 onClick = onAnalyzeClick,
                 modifier = Modifier.testTag("dashboard_quick_analyzer_button")
@@ -373,7 +398,8 @@ private fun FinancialHeroCard(
     totalOutcome: Long,
     netFlow: Long,
     latestBalance: Long?,
-    persianDigits: Boolean
+    persianDigits: Boolean,
+    onOpen3DStudio: () -> Unit
 ) {
     val financial = LocalFinancialColors.current
     val totalFlow = (totalIncome + totalOutcome).coerceAtLeast(1L)
@@ -382,6 +408,22 @@ private fun FinancialHeroCard(
         animationSpec = spring(stiffness = Spring.StiffnessLow),
         label = "incomeRatio"
     )
+
+    var heroTimeSec by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { nanos ->
+                if (lastNanos == 0L) {
+                    lastNanos = nanos
+                } else {
+                    val dt = ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    lastNanos = nanos
+                    heroTimeSec += dt
+                }
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -399,20 +441,66 @@ private fun FinancialHeroCard(
                     center = Offset(size.width * 0.12f, size.height * 0.05f)
                 )
                 drawCircle(
-                    color = Color(0xFF38BDF8).copy(alpha = 0.12f),
-                    radius = size.width * 0.32f,
+                    color = Color(0xFF38BDF8).copy(alpha = 0.14f),
+                    radius = size.width * 0.34f,
                     center = Offset(size.width * 0.92f, size.height * 0.95f)
                 )
             }
-            .padding(20.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // Live 3D floating golden gyroscope & crystal ornament in the hero background
+        Canvas(
+            modifier = Modifier
+                .matchParentSize()
+        ) {
+            val builder = MeshBuilder()
+            val pos = Vec3(-1.35f, 0.25f, 0f)
+            builder.addTorusRing(
+                center = pos,
+                majorRadius = 0.95f,
+                minorRadius = 0.06f,
+                majorSegments = 20,
+                minorSegments = 6,
+                material = Material3D(
+                    baseColor = Color(0xFF93C5FD),
+                    metalness = 0.85f,
+                    roughness = 0.2f,
+                    alpha = 0.32f
+                ),
+                rotX = heroTimeSec * 0.55f,
+                rotY = heroTimeSec * 0.35f
+            )
+            builder.addCrystalGem(
+                center = pos,
+                radiusX = 0.36f,
+                radiusY = 0.48f,
+                radiusZ = 0.36f,
+                material = Material3D(
+                    baseColor = if (netFlow >= 0L) Color(0xFF34D399) else Color(0xFFFB7185),
+                    metalness = 0.85f,
+                    roughness = 0.16f,
+                    emissive = Color(0xFF38BDF8),
+                    emissiveStrength = 0.25f,
+                    alpha = 0.38f
+                ),
+                rotY = -heroTimeSec * 0.85f
+            )
+            renderMesh(
+                faces = builder.faces,
+                camera = Camera3D(yaw = 0.25f, pitch = 0.22f, distance = 5.4f, fovScale = 1.4f, targetY = 0f),
+                lighting = StudioLighting(fogColor = financial.heroEnd)
+            )
+        }
+
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = stringResource(R.string.dashboard_net_balance),
                         style = MaterialTheme.typography.labelLarge,
@@ -427,26 +515,57 @@ private fun FinancialHeroCard(
                     )
                 }
 
-                if (latestBalance != null) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Surface(
-                        color = Color.White.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(14.dp)
+                        onClick = onOpen3DStudio,
+                        color = Color.White.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("hero_open_3d_studio_chip")
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalAlignment = Alignment.End
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ViewInAr,
+                                contentDescription = null,
+                                tint = Color(0xFFFDE68A),
+                                modifier = Modifier.size(16.dp)
+                            )
                             Text(
-                                text = stringResource(R.string.dashboard_latest_balance),
+                                text = stringResource(R.string.scene3d_open_button),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.8f)
-                            )
-                            Text(
-                                text = Formatters.formatToman(latestBalance, persianDigits),
-                                style = MaterialTheme.typography.labelLarge,
                                 color = Color.White,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+
+                    if (latestBalance != null) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.dashboard_latest_balance),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.8f)
+                                )
+                                Text(
+                                    text = Formatters.formatToman(latestBalance, persianDigits),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
