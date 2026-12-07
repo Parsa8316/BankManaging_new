@@ -82,7 +82,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Canvas
+import androidx.compose.material.icons.rounded.Lock
 import com.bankmanaging.app.R
+import com.bankmanaging.app.data.SensitivePreferenceKey
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.PersianDate
@@ -99,6 +101,7 @@ import com.bankmanaging.app.ui.scene3d.Vec3
 import com.bankmanaging.app.ui.theme.LocalFinancialColors
 import com.bankmanaging.app.ui.util.Formatters
 import com.bankmanaging.app.viewmodel.BankUiState
+import com.bankmanaging.app.viewmodel.SensitiveStorageStatus
 
 @Composable
 fun DashboardScreen(
@@ -114,6 +117,7 @@ fun DashboardScreen(
     onOpen3DStudio: () -> Unit,
     onOpenFilter: () -> Unit,
     onOpenSettings: () -> Unit,
+    onRetryStorageRecovery: () -> Unit = {},
     onAnalyzeSingleSms: (String, String) -> BankTransaction,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -143,6 +147,16 @@ fun DashboardScreen(
                     onAnalyzeClick = { showQuickAnalyzer = true },
                     onRefreshClick = onRefresh
                 )
+            }
+
+            if (uiState.storageStatus.hasAnyIssue) {
+                item(key = "storage_error_banner") {
+                    DashboardStorageErrorBanner(
+                        status = uiState.storageStatus,
+                        onRetry = onRetryStorageRecovery,
+                        onOpenSettings = onOpenSettings
+                    )
+                }
             }
 
             if (!uiState.hasSmsPermission) {
@@ -206,6 +220,7 @@ fun DashboardScreen(
                 item(key = "empty") {
                     EmptyTransactionsCard(
                         hasSenders = uiState.bankSenders.isNotEmpty(),
+                        sendersUnavailable = SensitivePreferenceKey.BANK_SENDERS in uiState.storageStatus.unavailableKeys,
                         hasActiveFilter = uiState.filter.isActive,
                         isCurrentMonthOnly = uiState.filter.isCurrentMonthRange,
                         onOpenSettings = onOpenSettings,
@@ -953,8 +968,77 @@ private fun TransactionItemCard(
 }
 
 @Composable
+private fun DashboardStorageErrorBanner(
+    status: SensitiveStorageStatus,
+    onRetry: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val bodyRes = when {
+        status.hasKeyUnavailableError -> R.string.storage_error_key_unavailable_body
+        status.unavailableKeys.isNotEmpty() -> R.string.storage_error_unavailable_body
+        else -> R.string.storage_error_migration_body
+    }
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dashboard_storage_error_banner")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = stringResource(R.string.storage_error_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = stringResource(bodyRes),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("dashboard_storage_retry_button")
+                ) {
+                    Text(stringResource(R.string.storage_action_retry))
+                }
+                Button(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("dashboard_storage_settings_button")
+                ) {
+                    Text(stringResource(R.string.nav_settings))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyTransactionsCard(
     hasSenders: Boolean,
+    sendersUnavailable: Boolean,
     hasActiveFilter: Boolean,
     isCurrentMonthOnly: Boolean,
     onOpenSettings: () -> Unit,
@@ -979,25 +1063,33 @@ private fun EmptyTransactionsCard(
                 modifier = Modifier
                     .size(64.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
+                    .background(
+                        if (sendersUnavailable) MaterialTheme.colorScheme.errorContainer
+                        else MaterialTheme.colorScheme.primaryContainer
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.AccountBalance,
+                    imageVector = if (sendersUnavailable) Icons.Rounded.Lock else Icons.Rounded.AccountBalance,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = if (sendersUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(32.dp)
                 )
             }
 
             Text(
-                text = stringResource(R.string.dashboard_empty_title),
+                text = if (sendersUnavailable) {
+                    stringResource(R.string.storage_error_dashboard_empty_title)
+                } else {
+                    stringResource(R.string.dashboard_empty_title)
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
 
             Text(
                 text = when {
+                    sendersUnavailable -> stringResource(R.string.storage_error_dashboard_empty_body)
                     !hasSenders -> stringResource(R.string.dashboard_empty_no_senders)
                     isCurrentMonthOnly -> "در ماه جاری تراکنشی یافت نشد. می‌توانید همه ماه‌ها را مشاهده کنید."
                     else -> stringResource(R.string.dashboard_empty_no_matches)
@@ -1009,7 +1101,7 @@ private fun EmptyTransactionsCard(
 
             Spacer(Modifier.height(4.dp))
 
-            if (isCurrentMonthOnly && hasSenders) {
+            if (!sendersUnavailable && isCurrentMonthOnly && hasSenders) {
                 FilledTonalButton(
                     onClick = onSelectAllMonths,
                     modifier = Modifier

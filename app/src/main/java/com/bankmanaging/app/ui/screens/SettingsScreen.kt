@@ -66,8 +66,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.Lock
 import com.bankmanaging.app.BuildConfig
 import com.bankmanaging.app.R
+import com.bankmanaging.app.data.SensitivePreferenceKey
 import com.bankmanaging.app.data.ThemeMode
 import com.bankmanaging.app.model.CurrencyUnit
 import com.bankmanaging.app.model.ExtractionMode
@@ -77,6 +79,7 @@ import com.bankmanaging.app.ui.theme.LocalFinancialColors
 import com.bankmanaging.app.ui.util.Formatters
 import com.bankmanaging.app.ui.util.ThousandsSeparatorVisualTransformation
 import com.bankmanaging.app.viewmodel.BankUiState
+import com.bankmanaging.app.viewmodel.SensitiveStorageStatus
 
 private val ThresholdPresets = listOf(
     5_000_000L,
@@ -102,6 +105,8 @@ fun SettingsScreen(
     onAddSpendingThreshold: (String) -> String?,
     onRemoveSpendingThreshold: (Long) -> Unit,
     onTestSpendingAlert: () -> Unit,
+    onRetryStorageRecovery: () -> Unit = {},
+    onResetLockedStorage: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -109,6 +114,10 @@ fun SettingsScreen(
     var senderError by remember { mutableStateOf<String?>(null) }
     var senderPendingDelete by remember { mutableStateOf<String?>(null) }
     var patternPendingDelete by remember { mutableStateOf<SmsPattern?>(null) }
+    var showResetLockedDialog by remember { mutableStateOf(false) }
+
+    val sendersUnavailable = SensitivePreferenceKey.BANK_SENDERS in uiState.storageStatus.unavailableKeys
+    val thresholdsUnavailable = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS in uiState.storageStatus.unavailableKeys
 
     Box(
         modifier = modifier
@@ -129,6 +138,16 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground
                 )
+            }
+
+            if (uiState.storageStatus.hasAnyIssue) {
+                item(key = "storage_status_card") {
+                    SettingsStorageErrorCard(
+                        status = uiState.storageStatus,
+                        onRetry = onRetryStorageRecovery,
+                        onRequestReset = { showResetLockedDialog = true }
+                    )
+                }
             }
 
             item(key = "segmented_tabs") {
@@ -190,6 +209,7 @@ fun SettingsScreen(
                                         senderError = error
                                     }
                                 },
+                                enabled = !sendersUnavailable,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -204,7 +224,22 @@ fun SettingsScreen(
                     }
                 }
 
-                if (uiState.bankSenders.isEmpty()) {
+                if (sendersUnavailable) {
+                    item(key = "senders_locked") {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = stringResource(R.string.storage_error_senders_locked),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(18.dp)
+                            )
+                        }
+                    }
+                } else if (uiState.bankSenders.isEmpty()) {
                     item(key = "empty_senders") {
                         Surface(
                             shape = RoundedCornerShape(18.dp),
@@ -272,6 +307,7 @@ fun SettingsScreen(
                     SpendingAlertsCard(
                         enabled = uiState.spendingAlertsEnabled,
                         thresholds = uiState.spendingAlertThresholds,
+                        thresholdsUnavailable = thresholdsUnavailable,
                         currentMonthOutcome = uiState.currentMonthOutcome,
                         persianDigits = uiState.usePersianDigits,
                         onToggleEnabled = onSpendingAlertsToggle,
@@ -435,6 +471,102 @@ fun SettingsScreen(
             }
         )
     }
+    if (showResetLockedDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetLockedDialog = false },
+            title = { Text(stringResource(R.string.storage_reset_dialog_title)) },
+            text = { Text(stringResource(R.string.storage_reset_dialog_body)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onResetLockedStorage()
+                        showResetLockedDialog = false
+                    },
+                    modifier = Modifier.testTag("settings_confirm_reset_storage_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.storage_reset_dialog_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetLockedDialog = false }) {
+                    Text(stringResource(R.string.settings_confirm_no))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsStorageErrorCard(
+    status: SensitiveStorageStatus,
+    onRetry: () -> Unit,
+    onRequestReset: () -> Unit
+) {
+    val bodyRes = when {
+        status.hasKeyUnavailableError -> R.string.storage_error_key_unavailable_body
+        status.unavailableKeys.isNotEmpty() -> R.string.storage_error_unavailable_body
+        else -> R.string.storage_error_migration_body
+    }
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_storage_error_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = stringResource(R.string.storage_error_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = stringResource(bodyRes),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_storage_retry_button")
+                ) {
+                    Text(stringResource(R.string.storage_action_retry))
+                }
+                if (status.canOfferControlledReset) {
+                    Button(
+                        onClick = onRequestReset,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_storage_reset_button")
+                    ) {
+                        Text(stringResource(R.string.storage_action_reset_locked))
+                    }
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -442,6 +574,7 @@ fun SettingsScreen(
 private fun SpendingAlertsCard(
     enabled: Boolean,
     thresholds: List<Long>,
+    thresholdsUnavailable: Boolean,
     currentMonthOutcome: Long,
     persianDigits: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
@@ -583,6 +716,7 @@ private fun SpendingAlertsCard(
                             thresholdError = err
                         }
                     },
+                    enabled = !thresholdsUnavailable,
                     shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp),
                     modifier = Modifier
@@ -596,7 +730,7 @@ private fun SpendingAlertsCard(
             }
 
             // Quick preset threshold chips (comma-separated)
-            val remainingPresets = ThresholdPresets.filterNot { it in thresholds }
+            val remainingPresets = if (thresholdsUnavailable) emptyList() else ThresholdPresets.filterNot { it in thresholds }
             if (remainingPresets.isNotEmpty()) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -615,7 +749,20 @@ private fun SpendingAlertsCard(
             }
 
             // List of configured thresholds
-            if (thresholds.isEmpty()) {
+            if (thresholdsUnavailable) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = stringResource(R.string.storage_error_thresholds_locked),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            } else if (thresholds.isEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),

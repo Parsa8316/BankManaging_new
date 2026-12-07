@@ -203,4 +203,22 @@
     <string name="scene3d_reset_camera">بازنشانی زاویه</string>
     <string name="scene3d_toggle_dock">نمایش یا مخفی‌سازی کنترل‌ها</string>
     <string name="scene3d_sample_preview">نمایش نمونه (با ثبت تراکنش‌ها به‌روز می‌شود)</string>
+
+    <!-- Secure Storage Status & Recovery -->
+    <string name="storage_error_title">دسترسی به تنظیمات امن امکان‌پذیر نیست</string>
+    <string name="storage_error_unavailable_body">بخشی از تنظیمات رمزگذاری‌شده (مانند فرستنده‌های بانکی، الگوها یا هشدارها) در حال حاضر قابل خواندن نیست. داده‌های ذخیره‌شده بدون تغییر حفظ شده‌اند تا از حذف ناخواسته جلوگیری شود.</string>
+    <string name="storage_error_key_unavailable_body">کلید امنیتی دستگاه برای باز کردن تنظیمات رمزگذاری‌شده در دسترس نیست. داده‌های قبلی بدون تغییر حفظ شده‌اند، اما بدون کلید اصلی امکان بازیابی آن‌ها وجود ندارد.</string>
+    <string name="storage_error_migration_body">انتقال تنظیمات قبلی به قالب رمزگذاری‌شده کامل نشد. تنظیمات قبلی شما بدون تغییر حفظ شده‌اند و می‌توانید دوباره تلاش کنید.</string>
+    <string name="storage_error_save_failed">ذخیره امن تنظیمات انجام نشد. اطلاعات قبلی بدون تغییر باقی ماند.</string>
+    <string name="storage_error_dashboard_empty_title">تنظیمات بانکی در دسترس نیست</string>
+    <string name="storage_error_dashboard_empty_body">به دلیل عدم دسترسی به تنظیمات رمزگذاری‌شده، فهرست فرستنده‌های بانکی بارگذاری نشد. تنظیمات شما حذف نشده است؛ برای بررسی به بخش تنظیمات بروید.</string>
+    <string name="storage_error_senders_locked">فهرست فرستنده‌های ذخیره‌شده در حال حاضر قابل خواندن نیست. برای جلوگیری از از دست رفتن تنظیمات قبلی، تغییر این بخش موقتاً قفل شده است.</string>
+    <string name="storage_error_thresholds_locked">آستانه‌های هشدار ذخیره‌شده در حال حاضر قابل خواندن نیستند و بدون تغییر حفظ شده‌اند.</string>
+    <string name="storage_action_retry">تلاش مجدد</string>
+    <string name="storage_action_reset_locked">بازنشانی تنظیمات قفل‌شده</string>
+    <string name="storage_reset_dialog_title">بازنشانی تنظیمات رمزگذاری‌شده</string>
+    <string name="storage_reset_dialog_body">اگر کلید امنیتی قبلی دستگاه دیگر در دسترس نباشد، تنظیمات رمزگذاری‌شده قبلی (فرستنده‌های بانکی، الگوهای سفارشی، تراکنش‌های نادیده‌گرفته‌شده و آستانه‌های هشدار) قابل بازیابی نیستند. با تأیید این گزینه، این موارد پاک می‌شوند تا بتوانید دوباره تنظیمات امن جدید ذخیره کنید.</string>
+    <string name="storage_reset_dialog_confirm">پاک‌سازی و شروع مجدد</string>
+    <string name="storage_reset_success">تنظیمات رمزگذاری‌شده با موفقیت بازنشانی شد. اکنون می‌توانید تنظیمات جدید خود را ثبت کنید.</string>
+    <string name="storage_reset_failed">بازنشانی کلید امنیتی با خطا مواجه شد. لطفاً بعداً دوباره تلاش کنید.</string>
 </resources>

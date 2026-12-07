@@ -4,7 +4,13 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bankmanaging.app.R
+import com.bankmanaging.app.data.CryptoError
+import com.bankmanaging.app.data.KeyResetResult
+import com.bankmanaging.app.data.MigrationResult
+import com.bankmanaging.app.data.PreferenceReadState
+import com.bankmanaging.app.data.PreferenceWriteResult
 import com.bankmanaging.app.data.PreferencesRepository
+import com.bankmanaging.app.data.SensitivePreferenceKey
 import com.bankmanaging.app.data.SmsParser
 import com.bankmanaging.app.data.SmsRepository
 import com.bankmanaging.app.data.SpendingAlertNotifier
@@ -31,6 +37,18 @@ data class ExpenseCategorySlice(
     val percentage: Float
 )
 
+data class SensitiveStorageStatus(
+    val unavailableKeys: Set<SensitivePreferenceKey> = emptySet(),
+    val hasKeyUnavailableError: Boolean = false,
+    val migrationFailed: Boolean = false
+) {
+    val hasAnyIssue: Boolean
+        get() = unavailableKeys.isNotEmpty() || migrationFailed
+
+    val canOfferControlledReset: Boolean
+        get() = unavailableKeys.isNotEmpty()
+}
+
 data class BankUiState(
     val hasSmsPermission: Boolean = false,
     val isLoading: Boolean = false,
@@ -53,6 +71,7 @@ data class BankUiState(
     val usePersianDigits: Boolean = true,
     val spendingAlertsEnabled: Boolean = false,
     val spendingAlertThresholds: List<Long> = emptyList(),
+    val storageStatus: SensitiveStorageStatus = SensitiveStorageStatus(),
     val snackbarMessage: String? = null
 )
 
@@ -70,29 +89,89 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<BankUiState> = _uiState.asStateFlow()
 
+    // Track per-flow unavailable errors and last surfaced snackbar signature to avoid spam
+    private val sourceUnavailableErrors = MutableStateFlow<Map<SensitivePreferenceKey, CryptoError?>>(emptyMap())
+    private val uiPrefsUnavailableErrors = MutableStateFlow<Map<SensitivePreferenceKey, CryptoError?>>(emptyMap())
+    private val migrationFailedFlag = MutableStateFlow(false)
+    private var lastReportedStorageIssueKey: String? = null
+
     init {
         SpendingAlertNotifier.ensureChannel(appContext)
 
         // Safely migrate any pre-existing plaintext sensitive prefs to Keystore-encrypted form
         viewModelScope.launch {
-            prefsRepository.migrateLegacySensitivePrefsIfNeeded()
+            runLegacyMigration()
+        }
+
+        // Consolidate sensitive storage status without repeating identical snackbars
+        viewModelScope.launch {
+            combine(
+                sourceUnavailableErrors,
+                uiPrefsUnavailableErrors,
+                migrationFailedFlag
+            ) { srcErr, uiErr, migFailed ->
+                val merged = LinkedHashMap<SensitivePreferenceKey, CryptoError?>()
+                merged.putAll(srcErr)
+                merged.putAll(uiErr)
+                SensitiveStorageStatus(
+                    unavailableKeys = merged.keys.toSet(),
+                    hasKeyUnavailableError = merged.values.any { it?.isKeyUnavailable == true },
+                    migrationFailed = migFailed
+                )
+            }.collect { status ->
+                _uiState.update { it.copy(storageStatus = status) }
+                val signature = "${status.unavailableKeys.sortedBy { it.ordinal }}|${status.hasKeyUnavailableError}|${status.migrationFailed}"
+                if (!status.hasAnyIssue) {
+                    lastReportedStorageIssueKey = null
+                } else if (signature != lastReportedStorageIssueKey) {
+                    lastReportedStorageIssueKey = signature
+                    val message = when {
+                        status.hasKeyUnavailableError -> appContext.getString(R.string.storage_error_key_unavailable_body)
+                        status.unavailableKeys.isNotEmpty() -> appContext.getString(R.string.storage_error_unavailable_body)
+                        else -> appContext.getString(R.string.storage_error_migration_body)
+                    }
+                    showSnackbar(message)
+                }
+            }
         }
 
         // Observe SMS source preferences (senders & patterns) -> re-read SMS inbox
         viewModelScope.launch {
             combine(
-                prefsRepository.bankSenders,
-                prefsRepository.smsPatterns
-            ) { senders, patterns ->
-                senders to patterns
-            }.collect { (senders, patterns) ->
+                prefsRepository.bankSendersState,
+                prefsRepository.smsPatternsState
+            ) { sendersState, patternsState ->
+                sendersState to patternsState
+            }.collect { (sendersState, patternsState) ->
+                val errors = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
+                if (sendersState is PreferenceReadState.Unavailable) {
+                    errors[sendersState.key] = sendersState.error
+                }
+                if (patternsState is PreferenceReadState.Unavailable) {
+                    errors[patternsState.key] = patternsState.error
+                }
+                sourceUnavailableErrors.value = errors
+
+                val effectiveSenders = sendersState.valueOrNull ?: emptyList()
+                val effectivePatterns = patternsState.valueOrNull ?: DefaultSmsPatterns.allDefaults
+
                 _uiState.update { current ->
                     current.copy(
-                        bankSenders = senders,
-                        smsPatterns = patterns
+                        bankSenders = effectiveSenders,
+                        smsPatterns = effectivePatterns
                     )
                 }
-                refreshTransactions(senders, patterns)
+                if (sendersState !is PreferenceReadState.Unavailable) {
+                    refreshTransactions(effectiveSenders, effectivePatterns)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            allTransactions = emptyList(),
+                            filteredTransactions = emptyList()
+                        )
+                    }
+                }
             }
         }
 
@@ -101,34 +180,50 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             combine(
                 prefsRepository.themeMode,
                 prefsRepository.usePersianDigits,
-                prefsRepository.ignoredTransactionIds,
+                prefsRepository.ignoredTransactionIdsState,
                 prefsRepository.spendingAlertsEnabled,
-                prefsRepository.spendingAlertThresholds
-            ) { themeMode, persianDigits, ignoredIds, alertsEnabled, thresholds ->
+                prefsRepository.spendingAlertThresholdsState
+            ) { themeMode, persianDigits, ignoredIdsState, alertsEnabled, thresholdsState ->
                 UiPrefsSnapshot(
                     themeMode = themeMode,
                     persianDigits = persianDigits,
-                    ignoredIds = ignoredIds,
+                    ignoredIdsState = ignoredIdsState,
                     alertsEnabled = alertsEnabled,
-                    thresholds = thresholds
+                    thresholdsState = thresholdsState
                 )
             }.collect { snap ->
+                val errors = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
+                if (snap.ignoredIdsState is PreferenceReadState.Unavailable) {
+                    errors[snap.ignoredIdsState.key] = snap.ignoredIdsState.error
+                }
+                if (snap.thresholdsState is PreferenceReadState.Unavailable) {
+                    errors[snap.thresholdsState.key] = snap.thresholdsState.error
+                }
+                uiPrefsUnavailableErrors.value = errors
+
+                val effectiveIgnored = snap.ignoredIdsState.valueOrNull ?: emptySet()
+                val effectiveThresholds = snap.thresholdsState.valueOrNull ?: emptyList()
+
                 _uiState.update { current ->
                     current.copy(
                         themeMode = snap.themeMode,
                         usePersianDigits = snap.persianDigits,
-                        ignoredTransactionIds = snap.ignoredIds,
+                        ignoredTransactionIds = effectiveIgnored,
                         spendingAlertsEnabled = snap.alertsEnabled,
-                        spendingAlertThresholds = snap.thresholds
+                        spendingAlertThresholds = effectiveThresholds
                     )
                 }
                 val state = _uiState.value
                 applyTransactionsAndFilter(
                     all = state.allTransactions,
                     filter = state.filter,
-                    ignoredIds = snap.ignoredIds
+                    ignoredIds = effectiveIgnored
                 )
-                evaluateSpendingAlertsIfNeeded()
+                if (snap.thresholdsState !is PreferenceReadState.Unavailable &&
+                    snap.ignoredIdsState !is PreferenceReadState.Unavailable
+                ) {
+                    evaluateSpendingAlertsIfNeeded()
+                }
             }
         }
     }
@@ -136,14 +231,53 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     private data class UiPrefsSnapshot(
         val themeMode: ThemeMode,
         val persianDigits: Boolean,
-        val ignoredIds: Set<Long>,
+        val ignoredIdsState: PreferenceReadState<Set<Long>>,
         val alertsEnabled: Boolean,
-        val thresholds: List<Long>
+        val thresholdsState: PreferenceReadState<List<Long>>
     )
+
+    private suspend fun runLegacyMigration() {
+        when (prefsRepository.migrateLegacySensitivePrefsIfNeeded()) {
+            is MigrationResult.NotNeeded,
+            is MigrationResult.Migrated -> {
+                migrationFailedFlag.value = false
+            }
+            is MigrationResult.Failed -> {
+                migrationFailedFlag.value = true
+            }
+        }
+    }
+
+    fun retrySensitiveStorageRecovery() {
+        lastReportedStorageIssueKey = null
+        viewModelScope.launch {
+            runLegacyMigration()
+            // Re-evaluate notified state and refresh transactions if senders are readable
+            val state = _uiState.value
+            if (SensitivePreferenceKey.BANK_SENDERS !in state.storageStatus.unavailableKeys) {
+                refreshTransactions()
+            }
+        }
+    }
+
+    fun resetUnrecoverableSensitivePreferences() {
+        viewModelScope.launch {
+            when (prefsRepository.resetUnrecoverableSensitivePreferences()) {
+                is KeyResetResult.Success -> {
+                    migrationFailedFlag.value = false
+                    lastReportedStorageIssueKey = null
+                    showSnackbar(appContext.getString(R.string.storage_reset_success))
+                }
+                is KeyResetResult.Failure -> {
+                    showSnackbar(appContext.getString(R.string.storage_reset_failed))
+                }
+            }
+        }
+    }
 
     fun onPermissionResult(granted: Boolean) {
         _uiState.update { it.copy(hasSmsPermission = granted) }
-        if (granted) {
+        if (granted && SensitivePreferenceKey.BANK_SENDERS !in _uiState.value.storageStatus.unavailableKeys) {
             refreshTransactions()
         }
     }
@@ -152,6 +286,10 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
         sendersOverride: List<String>? = null,
         patternsOverride: List<SmsPattern>? = null
     ) {
+        if (SensitivePreferenceKey.BANK_SENDERS in _uiState.value.storageStatus.unavailableKeys) {
+            _uiState.update { it.copy(isLoading = false) }
+            return
+        }
         val hasPerm = smsRepository.hasSmsPermission()
         _uiState.update { it.copy(hasSmsPermission = hasPerm, isLoading = true) }
         if (!hasPerm) {
@@ -208,6 +346,10 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleIgnoreTransaction(transactionId: Long) {
+        if (SensitivePreferenceKey.IGNORED_TRANSACTION_IDS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val currentIgnored = _uiState.value.ignoredTransactionIds
         val nowIgnored = transactionId !in currentIgnored
         val updated = if (nowIgnored) {
@@ -216,11 +358,17 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             currentIgnored - transactionId
         }
         viewModelScope.launch {
-            prefsRepository.saveIgnoredTransactionIds(updated)
-            val msg = appContext.getString(
-                if (nowIgnored) R.string.tx_ignored_snackbar else R.string.tx_restored_snackbar
-            )
-            showSnackbar(msg)
+            when (prefsRepository.saveIgnoredTransactionIds(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    val msg = appContext.getString(
+                        if (nowIgnored) R.string.tx_ignored_snackbar else R.string.tx_restored_snackbar
+                    )
+                    showSnackbar(msg)
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
     }
 
@@ -322,9 +470,14 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     private fun evaluateSpendingAlertsIfNeeded() {
         val state = _uiState.value
         if (!state.spendingAlertsEnabled || state.spendingAlertThresholds.isEmpty()) return
+        if (state.storageStatus.unavailableKeys.isNotEmpty()) return
 
         viewModelScope.launch {
-            val notifiedState = prefsRepository.getNotifiedAlertState()
+            val notifiedState = when (val readState = prefsRepository.getNotifiedAlertState()) {
+                is PreferenceReadState.Loaded -> readState.value
+                is PreferenceReadState.Missing -> readState.defaultValue
+                is PreferenceReadState.Unavailable -> return@launch
+            }
             val today = PersianDate.today()
             val updated = SpendingAlertNotifier.evaluateAndNotify(
                 context = appContext,
@@ -357,6 +510,9 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addSpendingThreshold(rawDigits: String): String? {
+        if (SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS in _uiState.value.storageStatus.unavailableKeys) {
+            return appContext.getString(R.string.storage_error_save_failed)
+        }
         val amount = Formatters.parseOptionalLong(rawDigits)
         if (amount == null || amount <= 0L) {
             return "لطفاً مبلغ معتبر (بزرگ‌تر از صفر) وارد کنید."
@@ -367,26 +523,42 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
         }
         val updated = (existing + amount).sorted()
         viewModelScope.launch {
-            prefsRepository.saveSpendingAlertThresholds(updated)
-            val formatted = Formatters.formatToman(amount, _uiState.value.usePersianDigits)
-            showSnackbar("آستانه هشدار «$formatted» اضافه شد.")
+            when (prefsRepository.saveSpendingAlertThresholds(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    val formatted = Formatters.formatToman(amount, _uiState.value.usePersianDigits)
+                    showSnackbar("آستانه هشدار «$formatted» اضافه شد.")
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
         return null
     }
 
     fun removeSpendingThreshold(amount: Long) {
+        if (SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val updated = _uiState.value.spendingAlertThresholds.filterNot { it == amount }
         viewModelScope.launch {
-            prefsRepository.saveSpendingAlertThresholds(updated)
-            val notified = prefsRepository.getNotifiedAlertState()
-            if (amount in notified.notifiedThresholds) {
-                prefsRepository.saveNotifiedAlertState(
-                    monthKey = notified.monthKey,
-                    notifiedThresholds = notified.notifiedThresholds - amount
-                )
+            when (prefsRepository.saveSpendingAlertThresholds(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    val notifiedState = prefsRepository.getNotifiedAlertState()
+                    if (notifiedState is PreferenceReadState.Loaded && amount in notifiedState.value.notifiedThresholds) {
+                        prefsRepository.saveNotifiedAlertState(
+                            monthKey = notifiedState.value.monthKey,
+                            notifiedThresholds = notifiedState.value.notifiedThresholds - amount
+                        )
+                    }
+                    val formatted = Formatters.formatToman(amount, _uiState.value.usePersianDigits)
+                    showSnackbar("آستانه «$formatted» حذف شد.")
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
             }
-            val formatted = Formatters.formatToman(amount, _uiState.value.usePersianDigits)
-            showSnackbar("آستانه «$formatted» حذف شد.")
         }
     }
 
@@ -461,6 +633,9 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addBankSender(rawInput: String): String? {
+        if (SensitivePreferenceKey.BANK_SENDERS in _uiState.value.storageStatus.unavailableKeys) {
+            return appContext.getString(R.string.storage_error_save_failed)
+        }
         val trimmed = SmsParser.sanitizeInput(rawInput, SmsParser.MAX_SENDER_LENGTH).trim()
         if (trimmed.isEmpty()) {
             return "لطفاً شماره یا نام فرستنده پیامک را وارد کنید."
@@ -475,21 +650,41 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
         }
         val updated = existing + normalized
         viewModelScope.launch {
-            prefsRepository.saveBankSenders(updated)
-            showSnackbar("فرستنده «$normalized» با موفقیت ذخیره شد.")
+            when (prefsRepository.saveBankSenders(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    showSnackbar("فرستنده «$normalized» با موفقیت ذخیره شد.")
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
         return null
     }
 
     fun removeBankSender(sender: String) {
+        if (SensitivePreferenceKey.BANK_SENDERS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val updated = _uiState.value.bankSenders.filterNot { it == sender }
         viewModelScope.launch {
-            prefsRepository.saveBankSenders(updated)
-            showSnackbar("فرستنده «$sender» حذف شد.")
+            when (prefsRepository.saveBankSenders(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    showSnackbar("فرستنده «$sender» حذف شد.")
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
     }
 
-    fun saveSmsPattern(pattern: SmsPattern) {
+    fun saveSmsPattern(pattern: SmsPattern, onSaved: () -> Unit = {}) {
+        if (SensitivePreferenceKey.SMS_PATTERNS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val current = _uiState.value.smsPatterns
         val exists = current.any { it.id == pattern.id }
         val updated = if (exists) {
@@ -498,46 +693,80 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             listOf(pattern) + current
         }
         viewModelScope.launch {
-            prefsRepository.saveSmsPatterns(updated)
-            showSnackbar("الگوی «${pattern.name}» ذخیره شد.")
+            when (prefsRepository.saveSmsPatterns(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    showSnackbar("الگوی «${pattern.name}» ذخیره شد.")
+                    onSaved()
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
     }
 
     fun togglePatternEnabled(patternId: String, enabled: Boolean) {
+        if (SensitivePreferenceKey.SMS_PATTERNS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val updated = _uiState.value.smsPatterns.map {
             if (it.id == patternId) it.copy(isEnabled = enabled) else it
         }
         viewModelScope.launch {
-            prefsRepository.saveSmsPatterns(updated)
+            if (prefsRepository.saveSmsPatterns(updated) is PreferenceWriteResult.Failure) {
+                showSaveFailureSnackbar()
+            }
         }
     }
 
-    fun duplicatePattern(pattern: SmsPattern): SmsPattern {
+    fun duplicatePattern(pattern: SmsPattern, onDuplicated: (SmsPattern) -> Unit = {}) {
         val copy = pattern.copy(
             id = "custom_${UUID.randomUUID()}",
             name = "${pattern.name} (کپی)",
             isBuiltIn = false,
             isEnabled = true
         )
-        saveSmsPattern(copy)
-        return copy
+        saveSmsPattern(copy) {
+            onDuplicated(copy)
+        }
     }
 
     fun deletePattern(patternId: String) {
+        if (SensitivePreferenceKey.SMS_PATTERNS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val target = _uiState.value.smsPatterns.firstOrNull { it.id == patternId } ?: return
         val updated = _uiState.value.smsPatterns.filterNot { it.id == patternId }
         viewModelScope.launch {
-            prefsRepository.saveSmsPatterns(updated)
-            showSnackbar("الگوی «${target.name}» حذف شد.")
+            when (prefsRepository.saveSmsPatterns(updated)) {
+                is PreferenceWriteResult.Success -> {
+                    showSnackbar("الگوی «${target.name}» حذف شد.")
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
     }
 
     fun resetDefaultPatterns() {
+        if (SensitivePreferenceKey.SMS_PATTERNS in _uiState.value.storageStatus.unavailableKeys) {
+            showSaveFailureSnackbar()
+            return
+        }
         val customOnly = _uiState.value.smsPatterns.filter { !it.isBuiltIn }
         val restored = customOnly + DefaultSmsPatterns.allDefaults
         viewModelScope.launch {
-            prefsRepository.saveSmsPatterns(restored)
-            showSnackbar("الگوهای پیش‌فرض بازگردانی شدند.")
+            when (prefsRepository.saveSmsPatterns(restored)) {
+                is PreferenceWriteResult.Success -> {
+                    showSnackbar("الگوهای پیش‌فرض بازگردانی شدند.")
+                }
+                is PreferenceWriteResult.Failure -> {
+                    showSaveFailureSnackbar()
+                }
+            }
         }
     }
 
@@ -576,6 +805,10 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             prefsRepository.setUsePersianDigits(enabled)
         }
+    }
+
+    private fun showSaveFailureSnackbar() {
+        showSnackbar(appContext.getString(R.string.storage_error_save_failed))
     }
 
     fun showSnackbar(message: String) {

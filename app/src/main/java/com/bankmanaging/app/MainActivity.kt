@@ -309,6 +309,7 @@ fun BankManagingApp(
                                                 onOpen3DStudio = { navController.navigate(Scene3DRoute) },
                                                 onOpenFilter = { navigateToPage(PAGE_FILTER) },
                                                 onOpenSettings = { navigateToPage(PAGE_SETTINGS) },
+                                                onRetryStorageRecovery = { viewModel.retrySensitiveStorageRecovery() },
                                                 onAnalyzeSingleSms = { sms, sender ->
                                                     viewModel.analyzeMessageWithActivePatterns(sms, sender)
                                                 },
@@ -340,8 +341,9 @@ fun BankManagingApp(
                                                     navController.navigate(PatternEditorRoute(patternId = id))
                                                 },
                                                 onDuplicatePattern = { pattern ->
-                                                    val copy = viewModel.duplicatePattern(pattern)
-                                                    navController.navigate(PatternEditorRoute(patternId = copy.id))
+                                                    viewModel.duplicatePattern(pattern) { copy ->
+                                                        navController.navigate(PatternEditorRoute(patternId = copy.id))
+                                                    }
                                                 },
                                                 onDeletePattern = { viewModel.deletePattern(it) },
                                                 onResetDefaultPatterns = { viewModel.resetDefaultPatterns() },
@@ -362,7 +364,9 @@ fun BankManagingApp(
                                                     requestNotificationOrRun(PendingNotificationAction.TEST_ALERT) {
                                                         viewModel.testSpendingAlertNotification()
                                                     }
-                                                }
+                                                },
+                                                onRetryStorageRecovery = { viewModel.retrySensitiveStorageRecovery() },
+                                                onResetLockedStorage = { viewModel.resetUnrecoverableSensitivePreferences() }
                                             )
                                         }
                                     }
@@ -381,8 +385,9 @@ fun BankManagingApp(
                                         viewModel.testPattern(pattern, sample)
                                     },
                                     onSave = { pattern ->
-                                        viewModel.saveSmsPattern(pattern)
-                                        navController.popBackStack()
+                                        viewModel.saveSmsPattern(pattern) {
+                                            navController.popBackStack()
+                                        }
                                     },
                                     onBack = { navController.popBackStack() }
                                 )

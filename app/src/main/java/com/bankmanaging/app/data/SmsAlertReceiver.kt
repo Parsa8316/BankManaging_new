@@ -57,9 +57,16 @@ class SmsAlertReceiver : BroadcastReceiver() {
             try {
                 runCatching {
                     val prefsRepository = PreferencesRepository(appContext)
-                    prefsRepository.migrateLegacySensitivePrefsIfNeeded()
+                    val migrationResult = prefsRepository.migrateLegacySensitivePrefsIfNeeded()
+                    // Continue reading only if legacy preferences remain readable; never overwrite on failure.
+                    if (migrationResult is MigrationResult.Failed && migrationResult.isStorageError) {
+                        return@runCatching
+                    }
 
-                    val snapshot = prefsRepository.getBackgroundAlertSnapshot()
+                    val snapshot = when (val snapshotResult = prefsRepository.getBackgroundAlertSnapshot()) {
+                        is BackgroundAlertSnapshotResult.Ready -> snapshotResult.snapshot
+                        is BackgroundAlertSnapshotResult.Unavailable -> return@runCatching
+                    }
                     if (!snapshot.alertsEnabled || snapshot.thresholds.isEmpty()) return@runCatching
                     if (!SpendingAlertNotifier.hasNotificationPermission(appContext)) return@runCatching
 
@@ -127,10 +134,14 @@ class SmsAlertReceiver : BroadcastReceiver() {
                     )
 
                     if (updatedNotified != null) {
-                        prefsRepository.saveNotifiedAlertState(
+                        val writeResult = prefsRepository.saveNotifiedAlertState(
                             monthKey = updatedNotified.monthKey,
                             notifiedThresholds = updatedNotified.notifiedThresholds
                         )
+                        if (writeResult is PreferenceWriteResult.Failure) {
+                            // Fail safely without crashing or pretending state was saved.
+                            return@runCatching
+                        }
                     }
                 }
             } finally {

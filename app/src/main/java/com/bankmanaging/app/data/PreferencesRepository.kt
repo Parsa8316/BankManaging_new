@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
+import java.io.IOException
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "bank_managing_prefs")
 
@@ -20,6 +21,64 @@ enum class ThemeMode {
     SYSTEM,
     LIGHT,
     DARK
+}
+
+enum class SensitivePreferenceKey {
+    BANK_SENDERS,
+    SMS_PATTERNS,
+    IGNORED_TRANSACTION_IDS,
+    SPENDING_ALERT_THRESHOLDS,
+    NOTIFIED_ALERT_STATE
+}
+
+sealed interface PreferenceReadState<out T> {
+    /** Preference has never been saved; safe to use [defaultValue]. */
+    data class Missing<T>(val defaultValue: T) : PreferenceReadState<T>
+
+    /** Preference was successfully read and decoded. */
+    data class Loaded<T>(
+        val value: T,
+        val wasLegacyPlaintext: Boolean = false
+    ) : PreferenceReadState<T>
+
+    /**
+     * Preference exists on disk, but could not be decrypted or decoded.
+     * The stored ciphertext is preserved untouched and is never replaced with defaults.
+     */
+    data class Unavailable(
+        val key: SensitivePreferenceKey,
+        val error: CryptoError? = null,
+        val isDecodingError: Boolean = false
+    ) : PreferenceReadState<Nothing>
+
+    val valueOrNull: T?
+        get() = when (this) {
+            is Loaded -> value
+            is Missing -> defaultValue
+            is Unavailable -> null
+        }
+
+    val isUnavailable: Boolean
+        get() = this is Unavailable
+}
+
+sealed interface PreferenceWriteResult {
+    data object Success : PreferenceWriteResult
+    data class Failure(
+        val key: SensitivePreferenceKey,
+        val error: CryptoError? = null,
+        val isStorageError: Boolean = false
+    ) : PreferenceWriteResult
+}
+
+sealed interface MigrationResult {
+    data object NotNeeded : MigrationResult
+    data class Migrated(val migratedCount: Int) : MigrationResult
+    data class Failed(
+        val failedKeys: Map<SensitivePreferenceKey, CryptoError>,
+        val preservedPlaintextCount: Int,
+        val isStorageError: Boolean = false
+    ) : MigrationResult
 }
 
 data class NotifiedAlertState(
@@ -37,24 +96,43 @@ data class BackgroundAlertSnapshot(
     val notifiedState: NotifiedAlertState
 )
 
+sealed interface BackgroundAlertSnapshotResult {
+    data class Ready(val snapshot: BackgroundAlertSnapshot) : BackgroundAlertSnapshotResult
+    data class Unavailable(val unavailableKeys: Map<SensitivePreferenceKey, CryptoError?>) : BackgroundAlertSnapshotResult
+}
+
 /**
  * Persists user preferences in Android DataStore.
  *
  * Ordinary UI settings (theme mode, Persian digits toggle, alert switch) are stored directly
- * in DataStore Preferences. Financial-privacy preferences (bank senders, custom SMS patterns,
- * ignored transaction IDs, spending alert thresholds, and triggered alert history) are encrypted
- * at rest with Android Keystore AES-256-GCM via [KeystoreCrypto], with transparent migration
- * from legacy unencrypted values.
+ * in DataStore Preferences (which is not encrypted by default). Financial-privacy preferences
+ * (bank senders, custom SMS patterns, ignored transaction IDs, spending alert thresholds, and
+ * triggered alert history) are encrypted at rest with Android Keystore AES-256-GCM via
+ * [SensitiveDataCipher] ([KeystoreCrypto] in production) before being committed to DataStore.
+ *
+ * Guarantees:
+ * - Missing preferences are always distinguished from decryption or decoding failures.
+ * - Unreadable encrypted values are never silently overwritten, deleted, or replaced with defaults.
+ * - Save operations fail explicitly if encryption fails and never fall back to plaintext writes.
+ * - Legacy plaintext migration is atomic: if any key fails to encrypt, original values remain intact.
  */
-class PreferencesRepository(private val context: Context) {
+class PreferencesRepository(
+    private val dataStore: DataStore<Preferences>,
+    private val cipher: SensitiveDataCipher = KeystoreCrypto
+) {
+
+    constructor(
+        context: Context,
+        cipher: SensitiveDataCipher = KeystoreCrypto
+    ) : this(context.dataStore, cipher)
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    private object Keys {
-        // Sensitive financial-privacy keys (encrypted at rest via KeystoreCrypto)
+    internal object Keys {
+        // Sensitive financial-privacy keys (encrypted at rest via SensitiveDataCipher)
         val BANK_SENDERS = stringPreferencesKey("bank_senders_json")
         val SMS_PATTERNS = stringPreferencesKey("sms_patterns_json")
         val IGNORED_TX_IDS = stringPreferencesKey("ignored_transaction_ids_json")
@@ -68,24 +146,59 @@ class PreferencesRepository(private val context: Context) {
         val SPENDING_ALERTS_ENABLED = booleanPreferencesKey("spending_alerts_enabled")
     }
 
-    private val sensitiveKeys = listOf(
-        Keys.BANK_SENDERS,
-        Keys.SMS_PATTERNS,
-        Keys.IGNORED_TX_IDS,
-        Keys.SPENDING_ALERT_THRESHOLDS,
-        Keys.NOTIFIED_MONTH_KEY,
-        Keys.NOTIFIED_THRESHOLDS
+    private data class SensitiveKeySpec(
+        val prefKey: Preferences.Key<String>,
+        val logicalKey: SensitivePreferenceKey
     )
 
-    val bankSenders: Flow<List<String>> = context.dataStore.data.map { prefs ->
-        decodeSenders(readSensitive(prefs[Keys.BANK_SENDERS]))
+    private val sensitiveKeySpecs = listOf(
+        SensitiveKeySpec(Keys.BANK_SENDERS, SensitivePreferenceKey.BANK_SENDERS),
+        SensitiveKeySpec(Keys.SMS_PATTERNS, SensitivePreferenceKey.SMS_PATTERNS),
+        SensitiveKeySpec(Keys.IGNORED_TX_IDS, SensitivePreferenceKey.IGNORED_TRANSACTION_IDS),
+        SensitiveKeySpec(Keys.SPENDING_ALERT_THRESHOLDS, SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS),
+        SensitiveKeySpec(Keys.NOTIFIED_MONTH_KEY, SensitivePreferenceKey.NOTIFIED_ALERT_STATE),
+        SensitiveKeySpec(Keys.NOTIFIED_THRESHOLDS, SensitivePreferenceKey.NOTIFIED_ALERT_STATE)
+    )
+
+    val bankSendersState: Flow<PreferenceReadState<List<String>>> = dataStore.data.map { prefs ->
+        readAndDecode(
+            stored = prefs[Keys.BANK_SENDERS],
+            logicalKey = SensitivePreferenceKey.BANK_SENDERS,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<String>>(raw) }
+        )
     }
 
-    val smsPatterns: Flow<List<SmsPattern>> = context.dataStore.data.map { prefs ->
-        decodePatterns(readSensitive(prefs[Keys.SMS_PATTERNS]))
+    val smsPatternsState: Flow<PreferenceReadState<List<SmsPattern>>> = dataStore.data.map { prefs ->
+        readAndDecode(
+            stored = prefs[Keys.SMS_PATTERNS],
+            logicalKey = SensitivePreferenceKey.SMS_PATTERNS,
+            defaultValue = DefaultSmsPatterns.allDefaults,
+            decoder = { raw ->
+                json.decodeFromString<List<SmsPattern>>(raw).ifEmpty { DefaultSmsPatterns.allDefaults }
+            }
+        )
     }
 
-    val themeMode: Flow<ThemeMode> = context.dataStore.data.map { prefs ->
+    val ignoredTransactionIdsState: Flow<PreferenceReadState<Set<Long>>> = dataStore.data.map { prefs ->
+        readAndDecode(
+            stored = prefs[Keys.IGNORED_TX_IDS],
+            logicalKey = SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
+            defaultValue = emptySet(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
+        )
+    }
+
+    val spendingAlertThresholdsState: Flow<PreferenceReadState<List<Long>>> = dataStore.data.map { prefs ->
+        readAndDecode(
+            stored = prefs[Keys.SPENDING_ALERT_THRESHOLDS],
+            logicalKey = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).sorted() }
+        )
+    }
+
+    val themeMode: Flow<ThemeMode> = dataStore.data.map { prefs ->
         when (prefs[Keys.THEME_MODE]) {
             ThemeMode.LIGHT.name -> ThemeMode.LIGHT
             ThemeMode.DARK.name -> ThemeMode.DARK
@@ -93,135 +206,439 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    val usePersianDigits: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val usePersianDigits: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[Keys.PERSIAN_DIGITS] ?: true
     }
 
-    val ignoredTransactionIds: Flow<Set<Long>> = context.dataStore.data.map { prefs ->
-        decodeLongSet(readSensitive(prefs[Keys.IGNORED_TX_IDS]))
-    }
-
-    val spendingAlertsEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val spendingAlertsEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false
     }
 
-    val spendingAlertThresholds: Flow<List<Long>> = context.dataStore.data.map { prefs ->
-        decodeLongList(readSensitive(prefs[Keys.SPENDING_ALERT_THRESHOLDS])).sorted()
-    }
-
     /**
-     * Safely migrates any legacy plaintext sensitive values in DataStore to AES-256-GCM
-     * Keystore-encrypted format without losing existing user data.
-     * Also scrubs any user-pasted raw SMS text from saved custom pattern definitions.
+     * Atomically migrates any legacy plaintext sensitive values in DataStore to AES-256-GCM
+     * encrypted format without losing existing user data.
+     *
+     * - Already encrypted values (starting with "enc:") are never re-encrypted or modified.
+     * - Failed decryptions are never misclassified as legacy plaintext.
+     * - All legacy values are encrypted in memory first; if any encryption fails, DataStore is
+     *   not edited and every original plaintext value is preserved untouched.
      */
-    suspend fun migrateLegacySensitivePrefsIfNeeded() {
-        runCatching {
-            context.dataStore.edit { prefs ->
-                for (key in sensitiveKeys) {
-                    val existing = prefs[key] ?: continue
-                    if (existing.isBlank() || KeystoreCrypto.isEncryptedValue(existing)) continue
+    suspend fun migrateLegacySensitivePrefsIfNeeded(): MigrationResult {
+        val currentPrefs = try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            return MigrationResult.Failed(
+                failedKeys = emptyMap(),
+                preservedPlaintextCount = 0,
+                isStorageError = true
+            )
+        }
 
-                    val payloadToEncrypt = if (key == Keys.SMS_PATTERNS) {
-                        val sanitized = sanitizePatternsForStorage(decodePatterns(existing))
-                        json.encodeToString(sanitized)
-                    } else {
-                        existing
-                    }
-                    val encrypted = KeystoreCrypto.encrypt(payloadToEncrypt)
-                    if (encrypted != null) {
-                        prefs[key] = encrypted
-                    }
+        val candidates = mutableListOf<Triple<SensitiveKeySpec, String, String>>()
+        for (spec in sensitiveKeySpecs) {
+            val existing = currentPrefs[spec.prefKey] ?: continue
+            if (existing.isBlank() || cipher.isEncryptedValue(existing)) continue
+
+            val payloadToEncrypt = if (spec.prefKey == Keys.SMS_PATTERNS) {
+                val parsed = runCatching { json.decodeFromString<List<SmsPattern>>(existing) }.getOrNull()
+                if (parsed != null) {
+                    json.encodeToString(sanitizePatternsForStorage(parsed))
+                } else {
+                    existing
+                }
+            } else {
+                existing
+            }
+            candidates.add(Triple(spec, existing, payloadToEncrypt))
+        }
+
+        if (candidates.isEmpty()) {
+            return MigrationResult.NotNeeded
+        }
+
+        // Never silently create a replacement key if encrypted entries already exist in DataStore.
+        val hasExistingEncryptedEntries = hasAnyEncryptedEntry(currentPrefs)
+        val allowCreateKey = !hasExistingEncryptedEntries
+
+        val encryptedByKey = linkedMapOf<Preferences.Key<String>, Pair<String, String>>()
+        val failedKeys = linkedMapOf<SensitivePreferenceKey, CryptoError>()
+
+        for ((spec, originalPlaintext, payloadToEncrypt) in candidates) {
+            when (val result = cipher.encrypt(payloadToEncrypt, allowCreateKey = allowCreateKey)) {
+                is EncryptResult.Success -> {
+                    encryptedByKey[spec.prefKey] = originalPlaintext to result.encodedValue
+                }
+                is EncryptResult.Failure -> {
+                    failedKeys[spec.logicalKey] = result.error
                 }
             }
         }
+
+        if (failedKeys.isNotEmpty()) {
+            return MigrationResult.Failed(
+                failedKeys = failedKeys,
+                preservedPlaintextCount = candidates.size
+            )
+        }
+
+        return try {
+            var appliedCount = 0
+            dataStore.edit { mutablePrefs ->
+                for ((prefKey, pair) in encryptedByKey) {
+                    val (expectedOriginal, encryptedValue) = pair
+                    if (mutablePrefs[prefKey] == expectedOriginal) {
+                        mutablePrefs[prefKey] = encryptedValue
+                        appliedCount++
+                    }
+                }
+            }
+            if (appliedCount == 0) MigrationResult.NotNeeded else MigrationResult.Migrated(appliedCount)
+        } catch (_: IOException) {
+            MigrationResult.Failed(
+                failedKeys = emptyMap(),
+                preservedPlaintextCount = candidates.size,
+                isStorageError = true
+            )
+        }
     }
 
-    suspend fun getNotifiedAlertState(): NotifiedAlertState {
-        val prefs = context.dataStore.data.first()
-        return NotifiedAlertState(
-            monthKey = readSensitive(prefs[Keys.NOTIFIED_MONTH_KEY]).orEmpty(),
-            notifiedThresholds = decodeLongSet(readSensitive(prefs[Keys.NOTIFIED_THRESHOLDS]))
+    suspend fun getNotifiedAlertState(): PreferenceReadState<NotifiedAlertState> {
+        val prefs = try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            return PreferenceReadState.Unavailable(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isDecodingError = false
+            )
+        }
+        return readNotifiedAlertState(prefs)
+    }
+
+    suspend fun getBackgroundAlertSnapshot(): BackgroundAlertSnapshotResult {
+        val prefs = try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            return BackgroundAlertSnapshotResult.Unavailable(
+                mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+            )
+        }
+
+        val sendersState = readAndDecode(
+            stored = prefs[Keys.BANK_SENDERS],
+            logicalKey = SensitivePreferenceKey.BANK_SENDERS,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<String>>(raw) }
         )
-    }
+        val patternsState = readAndDecode(
+            stored = prefs[Keys.SMS_PATTERNS],
+            logicalKey = SensitivePreferenceKey.SMS_PATTERNS,
+            defaultValue = DefaultSmsPatterns.allDefaults,
+            decoder = { raw ->
+                json.decodeFromString<List<SmsPattern>>(raw).ifEmpty { DefaultSmsPatterns.allDefaults }
+            }
+        )
+        val ignoredState = readAndDecode(
+            stored = prefs[Keys.IGNORED_TX_IDS],
+            logicalKey = SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
+            defaultValue = emptySet(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
+        )
+        val thresholdsState = readAndDecode(
+            stored = prefs[Keys.SPENDING_ALERT_THRESHOLDS],
+            logicalKey = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).sorted() }
+        )
+        val notifiedState = readNotifiedAlertState(prefs)
 
-    suspend fun getBackgroundAlertSnapshot(): BackgroundAlertSnapshot {
-        val prefs = context.dataStore.data.first()
-        return BackgroundAlertSnapshot(
-            bankSenders = decodeSenders(readSensitive(prefs[Keys.BANK_SENDERS])),
-            smsPatterns = decodePatterns(readSensitive(prefs[Keys.SMS_PATTERNS])),
-            ignoredTransactionIds = decodeLongSet(readSensitive(prefs[Keys.IGNORED_TX_IDS])),
-            usePersianDigits = prefs[Keys.PERSIAN_DIGITS] ?: true,
-            alertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false,
-            thresholds = decodeLongList(readSensitive(prefs[Keys.SPENDING_ALERT_THRESHOLDS])).sorted(),
-            notifiedState = NotifiedAlertState(
-                monthKey = readSensitive(prefs[Keys.NOTIFIED_MONTH_KEY]).orEmpty(),
-                notifiedThresholds = decodeLongSet(readSensitive(prefs[Keys.NOTIFIED_THRESHOLDS]))
+        val unavailable = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
+        listOf(sendersState, patternsState, ignoredState, thresholdsState, notifiedState).forEach { state ->
+            if (state is PreferenceReadState.Unavailable) {
+                unavailable[state.key] = state.error
+            }
+        }
+        if (unavailable.isNotEmpty()) {
+            return BackgroundAlertSnapshotResult.Unavailable(unavailable)
+        }
+
+        return BackgroundAlertSnapshotResult.Ready(
+            BackgroundAlertSnapshot(
+                bankSenders = sendersState.valueOrNull ?: emptyList(),
+                smsPatterns = patternsState.valueOrNull ?: DefaultSmsPatterns.allDefaults,
+                ignoredTransactionIds = ignoredState.valueOrNull ?: emptySet(),
+                usePersianDigits = prefs[Keys.PERSIAN_DIGITS] ?: true,
+                alertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false,
+                thresholds = thresholdsState.valueOrNull ?: emptyList(),
+                notifiedState = notifiedState.valueOrNull ?: NotifiedAlertState()
             )
         )
     }
 
-    suspend fun saveBankSenders(senders: List<String>) {
-        writeSensitive(Keys.BANK_SENDERS, json.encodeToString(senders))
+    suspend fun saveBankSenders(senders: List<String>): PreferenceWriteResult {
+        return writeSensitive(
+            prefKey = Keys.BANK_SENDERS,
+            logicalKey = SensitivePreferenceKey.BANK_SENDERS,
+            plaintext = json.encodeToString(senders)
+        )
     }
 
-    suspend fun saveSmsPatterns(patterns: List<SmsPattern>) {
+    suspend fun saveSmsPatterns(patterns: List<SmsPattern>): PreferenceWriteResult {
         val sanitized = sanitizePatternsForStorage(patterns)
-        writeSensitive(Keys.SMS_PATTERNS, json.encodeToString(sanitized))
+        return writeSensitive(
+            prefKey = Keys.SMS_PATTERNS,
+            logicalKey = SensitivePreferenceKey.SMS_PATTERNS,
+            plaintext = json.encodeToString(sanitized)
+        )
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = mode.name
         }
     }
 
     suspend fun setUsePersianDigits(enabled: Boolean) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.PERSIAN_DIGITS] = enabled
         }
     }
 
-    suspend fun saveIgnoredTransactionIds(ids: Set<Long>) {
-        writeSensitive(Keys.IGNORED_TX_IDS, json.encodeToString(ids.toList()))
+    suspend fun saveIgnoredTransactionIds(ids: Set<Long>): PreferenceWriteResult {
+        return writeSensitive(
+            prefKey = Keys.IGNORED_TX_IDS,
+            logicalKey = SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
+            plaintext = json.encodeToString(ids.toList())
+        )
     }
 
     suspend fun setSpendingAlertsEnabled(enabled: Boolean) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.SPENDING_ALERTS_ENABLED] = enabled
         }
     }
 
-    suspend fun saveSpendingAlertThresholds(thresholds: List<Long>) {
+    suspend fun saveSpendingAlertThresholds(thresholds: List<Long>): PreferenceWriteResult {
         val sortedUnique = thresholds.filter { it > 0L }.distinct().sorted()
-        writeSensitive(Keys.SPENDING_ALERT_THRESHOLDS, json.encodeToString(sortedUnique))
+        return writeSensitive(
+            prefKey = Keys.SPENDING_ALERT_THRESHOLDS,
+            logicalKey = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
+            plaintext = json.encodeToString(sortedUnique)
+        )
     }
 
-    suspend fun saveNotifiedAlertState(monthKey: String, notifiedThresholds: Set<Long>) {
-        val encMonth = KeystoreCrypto.encrypt(monthKey) ?: return
-        val encThresholds = KeystoreCrypto.encrypt(json.encodeToString(notifiedThresholds.toList())) ?: return
-        context.dataStore.edit { prefs ->
-            prefs[Keys.NOTIFIED_MONTH_KEY] = encMonth
-            prefs[Keys.NOTIFIED_THRESHOLDS] = encThresholds
+    suspend fun saveNotifiedAlertState(
+        monthKey: String,
+        notifiedThresholds: Set<Long>
+    ): PreferenceWriteResult {
+        val currentPrefs = try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            return PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isStorageError = true
+            )
         }
-    }
 
-    private suspend fun writeSensitive(key: Preferences.Key<String>, plaintext: String) {
-        val encrypted = KeystoreCrypto.encrypt(plaintext) ?: return
-        context.dataStore.edit { prefs ->
-            prefs[key] = encrypted
+        // Preserve undecryptable ciphertext rather than overwriting it silently.
+        checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_MONTH_KEY])?.let { error ->
+            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+        }
+        checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_THRESHOLDS])?.let { error ->
+            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+        }
+
+        val allowCreateKey = !hasAnyEncryptedEntry(currentPrefs)
+        val encMonth = when (val res = cipher.encrypt(monthKey, allowCreateKey = allowCreateKey)) {
+            is EncryptResult.Success -> res.encodedValue
+            is EncryptResult.Failure -> {
+                return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+            }
+        }
+        val encThresholds = when (
+            val res = cipher.encrypt(json.encodeToString(notifiedThresholds.toList()), allowCreateKey = allowCreateKey)
+        ) {
+            is EncryptResult.Success -> res.encodedValue
+            is EncryptResult.Failure -> {
+                return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+            }
+        }
+
+        return try {
+            dataStore.edit { prefs ->
+                prefs[Keys.NOTIFIED_MONTH_KEY] = encMonth
+                prefs[Keys.NOTIFIED_THRESHOLDS] = encThresholds
+            }
+            PreferenceWriteResult.Success
+        } catch (_: IOException) {
+            PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isStorageError = true
+            )
         }
     }
 
     /**
-     * Reads a sensitive preference value. Supports both encrypted ("enc:v1:...") values and
-     * legacy plaintext values so pre-existing user preferences continue working seamlessly.
+     * Controlled recovery operation triggered ONLY by an explicit user confirmation when
+     * encrypted preferences cannot be decrypted (e.g. missing/invalidated Keystore key).
+     *
+     * Deletes the unavailable Keystore key alias and clears encrypted sensitive entries so
+     * fresh encrypted settings can be saved, while preserving ordinary UI settings.
      */
-    private fun readSensitive(stored: String?): String? {
-        if (stored.isNullOrBlank()) return null
-        return if (KeystoreCrypto.isEncryptedValue(stored)) {
-            KeystoreCrypto.decrypt(stored)
+    suspend fun resetUnrecoverableSensitivePreferences(): KeyResetResult {
+        val resetKeyResult = cipher.resetKey()
+        if (resetKeyResult is KeyResetResult.Failure) {
+            return resetKeyResult
+        }
+        return try {
+            dataStore.edit { prefs ->
+                for (spec in sensitiveKeySpecs) {
+                    prefs.remove(spec.prefKey)
+                }
+            }
+            KeyResetResult.Success
+        } catch (_: IOException) {
+            KeyResetResult.Failure(CryptoError.GeneralFailure)
+        }
+    }
+
+    private suspend fun writeSensitive(
+        prefKey: Preferences.Key<String>,
+        logicalKey: SensitivePreferenceKey,
+        plaintext: String
+    ): PreferenceWriteResult {
+        val currentPrefs = try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            return PreferenceWriteResult.Failure(
+                key = logicalKey,
+                error = null,
+                isStorageError = true
+            )
+        }
+
+        // Refuse to overwrite an existing undecryptable encrypted value so user data is never lost silently.
+        checkExistingNotCorrupted(currentPrefs[prefKey])?.let { error ->
+            return PreferenceWriteResult.Failure(logicalKey, error)
+        }
+
+        val allowCreateKey = !hasAnyEncryptedEntry(currentPrefs)
+        val encrypted = when (val result = cipher.encrypt(plaintext, allowCreateKey = allowCreateKey)) {
+            is EncryptResult.Success -> result.encodedValue
+            is EncryptResult.Failure -> return PreferenceWriteResult.Failure(logicalKey, result.error)
+        }
+
+        return try {
+            dataStore.edit { prefs ->
+                prefs[prefKey] = encrypted
+            }
+            PreferenceWriteResult.Success
+        } catch (_: IOException) {
+            PreferenceWriteResult.Failure(
+                key = logicalKey,
+                error = null,
+                isStorageError = true
+            )
+        }
+    }
+
+    private fun checkExistingNotCorrupted(existingStored: String?): CryptoError? {
+        if (existingStored == null || !cipher.isEncryptedValue(existingStored)) return null
+        return when (val decryptResult = cipher.decrypt(existingStored)) {
+            is DecryptResult.Success -> null
+            is DecryptResult.Failure -> decryptResult.error
+        }
+    }
+
+    private fun hasAnyEncryptedEntry(prefs: Preferences): Boolean {
+        return sensitiveKeySpecs.any { spec -> cipher.isEncryptedValue(prefs[spec.prefKey]) }
+    }
+
+    private fun readNotifiedAlertState(prefs: Preferences): PreferenceReadState<NotifiedAlertState> {
+        val rawMonthStored = prefs[Keys.NOTIFIED_MONTH_KEY]
+        val rawThresholdsStored = prefs[Keys.NOTIFIED_THRESHOLDS]
+
+        if (rawMonthStored.isNullOrBlank() && rawThresholdsStored.isNullOrBlank()) {
+            return PreferenceReadState.Missing(NotifiedAlertState())
+        }
+
+        val monthState = readRawString(rawMonthStored, SensitivePreferenceKey.NOTIFIED_ALERT_STATE)
+        if (monthState is PreferenceReadState.Unavailable) return monthState
+
+        val thresholdsState = readAndDecode(
+            stored = rawThresholdsStored,
+            logicalKey = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+            defaultValue = emptySet(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
+        )
+        if (thresholdsState is PreferenceReadState.Unavailable) return thresholdsState
+
+        val wasLegacy = (monthState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true ||
+            (thresholdsState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true
+
+        return PreferenceReadState.Loaded(
+            value = NotifiedAlertState(
+                monthKey = monthState.valueOrNull.orEmpty(),
+                notifiedThresholds = thresholdsState.valueOrNull ?: emptySet()
+            ),
+            wasLegacyPlaintext = wasLegacy
+        )
+    }
+
+    private fun readRawString(
+        stored: String?,
+        logicalKey: SensitivePreferenceKey
+    ): PreferenceReadState<String> {
+        if (stored == null || stored.isEmpty()) {
+            return PreferenceReadState.Missing("")
+        }
+        return if (cipher.isEncryptedValue(stored)) {
+            when (val decrypted = cipher.decrypt(stored)) {
+                is DecryptResult.Success -> PreferenceReadState.Loaded(decrypted.plaintext, wasLegacyPlaintext = false)
+                is DecryptResult.Failure -> PreferenceReadState.Unavailable(logicalKey, error = decrypted.error)
+            }
         } else {
-            stored
+            PreferenceReadState.Loaded(stored, wasLegacyPlaintext = true)
+        }
+    }
+
+    private fun <T> readAndDecode(
+        stored: String?,
+        logicalKey: SensitivePreferenceKey,
+        defaultValue: T,
+        decoder: (String) -> T
+    ): PreferenceReadState<T> {
+        if (stored == null || stored.isBlank()) {
+            return PreferenceReadState.Missing(defaultValue)
+        }
+
+        val plaintext: String
+        val wasLegacy: Boolean
+        if (cipher.isEncryptedValue(stored)) {
+            when (val decrypted = cipher.decrypt(stored)) {
+                is DecryptResult.Success -> {
+                    plaintext = decrypted.plaintext
+                    wasLegacy = false
+                }
+                is DecryptResult.Failure -> {
+                    return PreferenceReadState.Unavailable(logicalKey, error = decrypted.error)
+                }
+            }
+        } else {
+            plaintext = stored
+            wasLegacy = true
+        }
+
+        return try {
+            PreferenceReadState.Loaded(decoder(plaintext), wasLegacyPlaintext = wasLegacy)
+        } catch (_: Exception) {
+            PreferenceReadState.Unavailable(
+                key = logicalKey,
+                error = null,
+                isDecodingError = true
+            )
         }
     }
 
@@ -239,27 +656,5 @@ class PreferencesRepository(private val context: Context) {
             }
             if (pattern.sampleSms == safeSample) pattern else pattern.copy(sampleSms = safeSample)
         }
-    }
-
-    private fun decodeSenders(raw: String?): List<String> {
-        if (raw.isNullOrBlank()) return emptyList()
-        return runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
-    }
-
-    private fun decodePatterns(raw: String?): List<SmsPattern> {
-        if (raw.isNullOrBlank()) return DefaultSmsPatterns.allDefaults
-        return runCatching { json.decodeFromString<List<SmsPattern>>(raw) }
-            .getOrDefault(DefaultSmsPatterns.allDefaults)
-            .ifEmpty { DefaultSmsPatterns.allDefaults }
-    }
-
-    private fun decodeLongSet(raw: String?): Set<Long> {
-        if (raw.isNullOrBlank()) return emptySet()
-        return runCatching { json.decodeFromString<List<Long>>(raw).toSet() }.getOrDefault(emptySet())
-    }
-
-    private fun decodeLongList(raw: String?): List<Long> {
-        if (raw.isNullOrBlank()) return emptyList()
-        return runCatching { json.decodeFromString<List<Long>>(raw) }.getOrDefault(emptyList())
     }
 }
