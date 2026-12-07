@@ -4,13 +4,15 @@ import com.bankmanaging.app.data.CryptoError
 import com.bankmanaging.app.data.NotifiedAlertState
 import com.bankmanaging.app.data.PreferenceReadState
 import com.bankmanaging.app.data.SensitivePreferenceKey
+import com.bankmanaging.app.data.SensitivePreferencesSnapshot
 import com.bankmanaging.app.model.SmsPattern
 import com.bankmanaging.app.model.TransactionFilter
 
 /**
  * Pure decision logic enforcing financial data integrity when encrypted preferences are
- * Missing, Loaded, or Unavailable. Shared conceptually by both foreground ViewModel
- * and background SMS alert evaluation.
+ * Missing, Loaded, or Unavailable. Operates on an atomic [SensitivePreferencesSnapshot]
+ * so all sensitive preference domains and [SensitivePreferencesSnapshot.pendingKeyCleanup]
+ * are evaluated from the exact same DataStore emission.
  */
 object FinancialDataIntegrity {
 
@@ -52,6 +54,14 @@ object FinancialDataIntegrity {
         NO_MATCHING_TRANSACTIONS
     }
 
+    fun resolveSmsSources(snapshot: SensitivePreferencesSnapshot): SmsSourceResolution {
+        return resolveSmsSources(
+            sendersState = snapshot.bankSenders,
+            patternsState = snapshot.smsPatterns,
+            pendingKeyCleanup = snapshot.pendingKeyCleanup
+        )
+    }
+
     fun resolveSmsSources(
         sendersState: PreferenceReadState<List<String>>,
         patternsState: PreferenceReadState<List<SmsPattern>>,
@@ -90,6 +100,13 @@ object FinancialDataIntegrity {
         return SmsSourceResolution.Ready(bankSenders = senders, smsPatterns = patterns)
     }
 
+    fun resolveIgnoredIds(snapshot: SensitivePreferencesSnapshot): IgnoredIdsResolution {
+        return resolveIgnoredIds(
+            ignoredIdsState = snapshot.ignoredTransactionIds,
+            pendingKeyCleanup = snapshot.pendingKeyCleanup
+        )
+    }
+
     fun resolveIgnoredIds(
         ignoredIdsState: PreferenceReadState<Set<Long>>,
         pendingKeyCleanup: Boolean = false
@@ -102,6 +119,15 @@ object FinancialDataIntegrity {
             is PreferenceReadState.Missing -> IgnoredIdsResolution.Ready(ignoredIdsState.defaultValue)
             is PreferenceReadState.Unavailable -> IgnoredIdsResolution.Unavailable(ignoredIdsState.error)
         }
+    }
+
+    fun canComputeFinancialTotals(snapshot: SensitivePreferencesSnapshot): Boolean {
+        return canComputeFinancialTotals(
+            sendersState = snapshot.bankSenders,
+            patternsState = snapshot.smsPatterns,
+            ignoredIdsState = snapshot.ignoredTransactionIds,
+            pendingKeyCleanup = snapshot.pendingKeyCleanup
+        )
     }
 
     /**
@@ -119,6 +145,17 @@ object FinancialDataIntegrity {
         return sendersState !is PreferenceReadState.Unavailable &&
             patternsState !is PreferenceReadState.Unavailable &&
             ignoredIdsState !is PreferenceReadState.Unavailable
+    }
+
+    fun resolveSpendingAlertInputs(snapshot: SensitivePreferencesSnapshot): SpendingAlertInputsResolution {
+        return resolveSpendingAlertInputs(
+            sendersState = snapshot.bankSenders,
+            patternsState = snapshot.smsPatterns,
+            ignoredIdsState = snapshot.ignoredTransactionIds,
+            thresholdsState = snapshot.spendingAlertThresholds,
+            notifiedState = snapshot.notifiedAlertState,
+            pendingKeyCleanup = snapshot.pendingKeyCleanup
+        )
     }
 
     /**

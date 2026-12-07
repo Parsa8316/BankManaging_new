@@ -5,11 +5,13 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.SmsPattern
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -21,10 +23,11 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 /**
  * Process-wide serialization lock for all sensitive preference mutations, legacy migrations,
- * and Keystore recovery operations. Shared across foreground ViewModel and background
- * BroadcastReceiver repository instances inside the same process.
+ * Keystore recovery operations, and background/foreground alert validation + commits.
+ * Shared across foreground ViewModel and background BroadcastReceiver repository instances
+ * inside the same process.
  *
- * Never acquired while collecting DataStore Flows to prevent deadlocks.
+ * Never acquired while collecting an indefinite DataStore Flow to prevent deadlocks.
  */
 private val SharedSensitiveStorageMutex = Mutex()
 
@@ -120,6 +123,61 @@ data class NotifiedAlertState(
     val notifiedThresholds: Set<Long> = emptySet()
 )
 
+/**
+ * Atomic, immutable snapshot of all sensitive encrypted preference domains, the persistent
+ * recovery key-cleanup marker, and the monotonic configuration revision, all derived from a
+ * single Jetpack DataStore [Preferences] emission.
+ */
+data class SensitivePreferencesSnapshot(
+    val bankSenders: PreferenceReadState<List<String>>,
+    val smsPatterns: PreferenceReadState<List<SmsPattern>>,
+    val ignoredTransactionIds: PreferenceReadState<Set<Long>>,
+    val spendingAlertThresholds: PreferenceReadState<List<Long>>,
+    val notifiedAlertState: PreferenceReadState<NotifiedAlertState>,
+    val pendingKeyCleanup: Boolean,
+    val configRevision: Long
+) {
+    val unavailableKeys: Map<SensitivePreferenceKey, CryptoError?>
+        get() {
+            val map = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
+            if (bankSenders is PreferenceReadState.Unavailable) {
+                map[bankSenders.key] = bankSenders.error
+            }
+            if (smsPatterns is PreferenceReadState.Unavailable) {
+                map[smsPatterns.key] = smsPatterns.error
+            }
+            if (ignoredTransactionIds is PreferenceReadState.Unavailable) {
+                map[ignoredTransactionIds.key] = ignoredTransactionIds.error
+            }
+            if (spendingAlertThresholds is PreferenceReadState.Unavailable) {
+                map[spendingAlertThresholds.key] = spendingAlertThresholds.error
+            }
+            if (notifiedAlertState is PreferenceReadState.Unavailable) {
+                map[notifiedAlertState.key] = notifiedAlertState.error
+            }
+            return map
+        }
+
+    val hasAnyUnavailable: Boolean
+        get() = bankSenders.isUnavailable ||
+            smsPatterns.isUnavailable ||
+            ignoredTransactionIds.isUnavailable ||
+            spendingAlertThresholds.isUnavailable ||
+            notifiedAlertState.isUnavailable
+
+    companion object {
+        fun initialDefault(): SensitivePreferencesSnapshot = SensitivePreferencesSnapshot(
+            bankSenders = PreferenceReadState.Missing(emptyList()),
+            smsPatterns = PreferenceReadState.Missing(DefaultSmsPatterns.allDefaults),
+            ignoredTransactionIds = PreferenceReadState.Missing(emptySet()),
+            spendingAlertThresholds = PreferenceReadState.Missing(emptyList()),
+            notifiedAlertState = PreferenceReadState.Missing(NotifiedAlertState()),
+            pendingKeyCleanup = false,
+            configRevision = 0L
+        )
+    }
+}
+
 data class BackgroundAlertSnapshot(
     val bankSenders: List<String>,
     val smsPatterns: List<SmsPattern>,
@@ -127,12 +185,47 @@ data class BackgroundAlertSnapshot(
     val usePersianDigits: Boolean,
     val alertsEnabled: Boolean,
     val thresholds: List<Long>,
-    val notifiedState: NotifiedAlertState
+    val notifiedState: NotifiedAlertState,
+    val configRevision: Long
 )
 
 sealed interface BackgroundAlertSnapshotResult {
     data class Ready(val snapshot: BackgroundAlertSnapshot) : BackgroundAlertSnapshotResult
     data class Unavailable(val unavailableKeys: Map<SensitivePreferenceKey, CryptoError?>) : BackgroundAlertSnapshotResult
+}
+
+sealed interface AlertCommitResult {
+    /** No thresholds needed notification and no history update was required. */
+    data object NoOp : AlertCommitResult
+
+    /** Alert history was durably committed and any newly exceeded alerts were dispatched. */
+    data class Committed(
+        val newlyNotifiedThresholds: List<Long>,
+        val updatedState: NotifiedAlertState
+    ) : AlertCommitResult
+
+    /** Spending alerts are disabled or no thresholds exist in the live configuration. */
+    data object Disabled : AlertCommitResult
+
+    /**
+     * Sensitive configuration changed (via recovery or a settings edit) after the preliminary
+     * snapshot was read; alert processing aborted safely without sending stale notifications.
+     */
+    data class AbortedStaleConfiguration(
+        val expectedRevision: Long,
+        val currentRevision: Long
+    ) : AlertCommitResult
+
+    /** Recovery key cleanup is currently pending; alert processing aborted safely. */
+    data object AbortedPendingKeyCleanup : AlertCommitResult
+
+    /** One or more required sensitive preferences are currently unavailable. */
+    data class AbortedUnavailable(
+        val unavailableKeys: Map<SensitivePreferenceKey, CryptoError?>
+    ) : AlertCommitResult
+
+    /** Notification history persistence failed; no notification was dispatched. */
+    data class PersistenceFailed(val failure: PreferenceWriteResult.Failure) : AlertCommitResult
 }
 
 /**
@@ -145,12 +238,16 @@ sealed interface BackgroundAlertSnapshotResult {
  * [SensitiveDataCipher] ([KeystoreCrypto] in production) before being committed to DataStore.
  *
  * Guarantees:
+ * - All sensitive read states and [Keys.RECOVERY_KEY_CLEANUP_PENDING] are derived atomically
+ *   from a single DataStore [Preferences] emission via [sensitivePreferencesSnapshot].
  * - Missing preferences are always distinguished from decryption or decoding failures.
  * - Unreadable encrypted values are never silently overwritten, deleted, or replaced with defaults.
  * - Save operations fail explicitly if encryption fails and never fall back to plaintext writes.
  * - Legacy plaintext migration is atomic: if any key fails to encrypt, original values remain intact.
  * - Destructive recovery clears DataStore BEFORE deleting the Keystore key, persists a pending
  *   key-cleanup marker across interruptions, and serializes against concurrent sensitive mutations.
+ * - Final spending-alert validation, history commit, and notification dispatch execute inside a
+ *   narrowly scoped critical section protected by [mutationMutex] and guarded by [Keys.SENSITIVE_CONFIG_REVISION].
  */
 class PreferencesRepository(
     private val dataStore: DataStore<Preferences>,
@@ -180,6 +277,10 @@ class PreferencesRepository(
         // Persistent marker set atomically during recovery until Keystore key deletion finishes
         val RECOVERY_KEY_CLEANUP_PENDING = booleanPreferencesKey("recovery_key_cleanup_pending")
 
+        // Monotonic configuration revision incremented on every sensitive config edit or recovery.
+        // Never cleared during recovery so pre-recovery snapshots are permanently invalidated.
+        val SENSITIVE_CONFIG_REVISION = longPreferencesKey("sensitive_config_revision")
+
         // Ordinary UI / display preferences (stored directly in DataStore)
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val PERSIAN_DIGITS = booleanPreferencesKey("use_persian_digits")
@@ -200,51 +301,33 @@ class PreferencesRepository(
         SensitiveKeySpec(Keys.NOTIFIED_THRESHOLDS, SensitivePreferenceKey.NOTIFIED_ALERT_STATE)
     )
 
-    val bankSendersState: Flow<PreferenceReadState<List<String>>> = dataStore.data.map { prefs ->
-        readAndDecode(
-            stored = prefs[Keys.BANK_SENDERS],
-            logicalKey = SensitivePreferenceKey.BANK_SENDERS,
-            defaultValue = emptyList(),
-            decoder = { raw -> json.decodeFromString<List<String>>(raw) }
-        )
-    }
+    /**
+     * Unified, atomic flow deriving all sensitive preference states, [SensitivePreferencesSnapshot.pendingKeyCleanup],
+     * and [SensitivePreferencesSnapshot.configRevision] from ONE DataStore [Preferences] emission.
+     *
+     * Does NOT acquire [mutationMutex] while collecting.
+     */
+    val sensitivePreferencesSnapshot: Flow<SensitivePreferencesSnapshot> = dataStore.data.map { prefs ->
+        buildSensitiveSnapshot(prefs)
+    }.distinctUntilChanged()
 
-    val smsPatternsState: Flow<PreferenceReadState<List<SmsPattern>>> = dataStore.data.map { prefs ->
-        readAndDecode(
-            stored = prefs[Keys.SMS_PATTERNS],
-            logicalKey = SensitivePreferenceKey.SMS_PATTERNS,
-            defaultValue = DefaultSmsPatterns.allDefaults,
-            decoder = { raw ->
-                json.decodeFromString<List<SmsPattern>>(raw).ifEmpty { DefaultSmsPatterns.allDefaults }
-            }
-        )
-    }
+    val bankSendersState: Flow<PreferenceReadState<List<String>>> =
+        sensitivePreferencesSnapshot.map { it.bankSenders }.distinctUntilChanged()
 
-    val ignoredTransactionIdsState: Flow<PreferenceReadState<Set<Long>>> = dataStore.data.map { prefs ->
-        readAndDecode(
-            stored = prefs[Keys.IGNORED_TX_IDS],
-            logicalKey = SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
-            defaultValue = emptySet(),
-            decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
-        )
-    }
+    val smsPatternsState: Flow<PreferenceReadState<List<SmsPattern>>> =
+        sensitivePreferencesSnapshot.map { it.smsPatterns }.distinctUntilChanged()
 
-    val spendingAlertThresholdsState: Flow<PreferenceReadState<List<Long>>> = dataStore.data.map { prefs ->
-        readAndDecode(
-            stored = prefs[Keys.SPENDING_ALERT_THRESHOLDS],
-            logicalKey = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
-            defaultValue = emptyList(),
-            decoder = { raw -> json.decodeFromString<List<Long>>(raw).sorted() }
-        )
-    }
+    val ignoredTransactionIdsState: Flow<PreferenceReadState<Set<Long>>> =
+        sensitivePreferencesSnapshot.map { it.ignoredTransactionIds }.distinctUntilChanged()
 
-    val notifiedAlertState: Flow<PreferenceReadState<NotifiedAlertState>> = dataStore.data.map { prefs ->
-        readNotifiedAlertState(prefs)
-    }
+    val spendingAlertThresholdsState: Flow<PreferenceReadState<List<Long>>> =
+        sensitivePreferencesSnapshot.map { it.spendingAlertThresholds }.distinctUntilChanged()
 
-    val pendingKeyCleanup: Flow<Boolean> = dataStore.data.map { prefs ->
-        prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true
-    }
+    val notifiedAlertState: Flow<PreferenceReadState<NotifiedAlertState>> =
+        sensitivePreferencesSnapshot.map { it.notifiedAlertState }.distinctUntilChanged()
+
+    val pendingKeyCleanup: Flow<Boolean> =
+        sensitivePreferencesSnapshot.map { it.pendingKeyCleanup }.distinctUntilChanged()
 
     val themeMode: Flow<ThemeMode> = dataStore.data.map { prefs ->
         when (prefs[Keys.THEME_MODE]) {
@@ -252,21 +335,21 @@ class PreferencesRepository(
             ThemeMode.DARK.name -> ThemeMode.DARK
             else -> ThemeMode.SYSTEM
         }
-    }
+    }.distinctUntilChanged()
 
     val usePersianDigits: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[Keys.PERSIAN_DIGITS] ?: true
-    }
+    }.distinctUntilChanged()
 
     val spendingAlertsEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false
-    }
+    }.distinctUntilChanged()
 
     /**
      * Atomically migrates any legacy plaintext sensitive values in DataStore to AES-256-GCM
      * encrypted format without losing existing user data.
      *
-     * - Serialized via [mutationMutex] against concurrent writes and recovery.
+     * - Serialized via [mutationMutex] against concurrent writes, alerts, and recovery.
      * - Blocked while [Keys.RECOVERY_KEY_CLEANUP_PENDING] is set.
      * - Already encrypted values (starting with "enc:") are never re-encrypted or modified.
      * - Failed decryptions are never misclassified as legacy plaintext.
@@ -274,21 +357,11 @@ class PreferencesRepository(
      *   not edited and every original plaintext value is preserved untouched.
      */
     suspend fun migrateLegacySensitivePrefsIfNeeded(): MigrationResult = mutationMutex.withLock {
-        val currentPrefs = try {
-            dataStore.data.first()
-        } catch (_: IOException) {
-            return@withLock MigrationResult.Failed(
-                failedKeys = emptyMap(),
-                preservedPlaintextCount = 0,
-                isStorageError = true
-            )
-        } catch (_: RuntimeException) {
-            return@withLock MigrationResult.Failed(
-                failedKeys = emptyMap(),
-                preservedPlaintextCount = 0,
-                isStorageError = true
-            )
-        }
+        val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock MigrationResult.Failed(
+            failedKeys = emptyMap(),
+            preservedPlaintextCount = 0,
+            isStorageError = true
+        )
 
         if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
             return@withLock MigrationResult.Failed(
@@ -354,6 +427,10 @@ class PreferencesRepository(
                         appliedCount++
                     }
                 }
+                if (appliedCount > 0) {
+                    val currentRev = mutablePrefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+                    mutablePrefs[Keys.SENSITIVE_CONFIG_REVISION] = currentRev + 1L
+                }
             }
             if (appliedCount == 0) MigrationResult.NotNeeded else MigrationResult.Migrated(appliedCount)
         } catch (_: IOException) {
@@ -371,141 +448,116 @@ class PreferencesRepository(
         }
     }
 
-    suspend fun getNotifiedAlertState(): PreferenceReadState<NotifiedAlertState> {
-        val prefs = try {
-            dataStore.data.first()
-        } catch (_: IOException) {
-            return PreferenceReadState.Unavailable(
-                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
-                error = null,
-                isDecodingError = false
-            )
-        } catch (_: RuntimeException) {
-            return PreferenceReadState.Unavailable(
-                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
-                error = null,
-                isDecodingError = false
-            )
-        }
+    suspend fun getNotifiedAlertState(): PreferenceReadState<NotifiedAlertState> = mutationMutex.withLock {
+        val prefs = readCurrentPrefsOrNull() ?: return@withLock PreferenceReadState.Unavailable(
+            key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+            error = null,
+            isDecodingError = false
+        )
         if (prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
-            return PreferenceReadState.Unavailable(
+            return@withLock PreferenceReadState.Unavailable(
                 key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
                 error = CryptoError.RecoveryPending
             )
         }
-        return readNotifiedAlertState(prefs)
+        readNotifiedAlertState(prefs)
     }
 
-    suspend fun getBackgroundAlertSnapshot(): BackgroundAlertSnapshotResult {
-        val prefs = try {
-            dataStore.data.first()
-        } catch (_: IOException) {
-            return BackgroundAlertSnapshotResult.Unavailable(
-                mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+    /**
+     * Reads a consistent, mutex-coordinated preliminary snapshot for background SMS processing.
+     *
+     * Callers MUST NOT treat this snapshot as authorization to send notifications later; they
+     * MUST revalidate and commit through [evaluateAndCommitSpendingAlerts] using the returned
+     * [BackgroundAlertSnapshot.configRevision].
+     */
+    suspend fun getBackgroundAlertSnapshot(): BackgroundAlertSnapshotResult = mutationMutex.withLock {
+        val prefs = readCurrentPrefsOrNull() ?: return@withLock BackgroundAlertSnapshotResult.Unavailable(
+            mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+        )
+        buildBackgroundAlertSnapshot(prefs)
+    }
+
+    /**
+     * Narrowly scoped, mutex-protected critical section that revalidates live sensitive storage
+     * immediately before any spending-alert side effect, commits updated deduplication history,
+     * and dispatches notifications without allowing recovery or concurrent settings edits to
+     * interleave between validation and commit.
+     *
+     * Preliminary SMS scanning and parsing MUST occur BEFORE invoking this method so [mutationMutex]
+     * is never held during expensive inbox I/O.
+     */
+    suspend fun evaluateAndCommitSpendingAlerts(
+        expectedConfigRevision: Long,
+        currentMonthOutcome: Long,
+        currentMonthKey: String,
+        canPostNotifications: () -> Boolean,
+        postNotifications: (newlyExceededThresholds: List<Long>, liveSnapshot: BackgroundAlertSnapshot) -> Unit
+    ): AlertCommitResult = mutationMutex.withLock {
+        val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock AlertCommitResult.AbortedUnavailable(
+            mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+        )
+
+        if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return@withLock AlertCommitResult.AbortedPendingKeyCleanup
+        }
+
+        val liveSnapshot = when (val snap = buildBackgroundAlertSnapshot(currentPrefs)) {
+            is BackgroundAlertSnapshotResult.Ready -> snap.snapshot
+            is BackgroundAlertSnapshotResult.Unavailable -> {
+                return@withLock AlertCommitResult.AbortedUnavailable(snap.unavailableKeys)
+            }
+        }
+
+        // Fail closed if recovery or any sensitive configuration edit occurred since preliminary read
+        if (liveSnapshot.configRevision != expectedConfigRevision) {
+            return@withLock AlertCommitResult.AbortedStaleConfiguration(
+                expectedRevision = expectedConfigRevision,
+                currentRevision = liveSnapshot.configRevision
             )
-        } catch (_: RuntimeException) {
-            return BackgroundAlertSnapshotResult.Unavailable(
-                mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+        }
+
+        if (!liveSnapshot.alertsEnabled || liveSnapshot.thresholds.isEmpty()) {
+            return@withLock AlertCommitResult.Disabled
+        }
+
+        if (!canPostNotifications()) {
+            return@withLock AlertCommitResult.NoOp
+        }
+
+        // Deduplicate against the LIVE notifiedState inside the critical section
+        val decision = SpendingAlertNotifier.computePendingAlertDecision(
+            currentMonthOutcome = currentMonthOutcome,
+            currentMonthKey = currentMonthKey,
+            alertsEnabled = liveSnapshot.alertsEnabled,
+            thresholds = liveSnapshot.thresholds,
+            notifiedState = liveSnapshot.notifiedState
+        )
+
+        val updatedState = decision.updatedNotifiedState
+            ?: return@withLock AlertCommitResult.NoOp
+
+        // Persist updated history BEFORE dispatching notifications using internal lock-aware helper
+        // (avoids nested non-reentrant Mutex acquisition and prevents untracked duplicate notifications).
+        when (
+            val writeResult = saveNotifiedAlertStateLocked(
+                currentPrefs = currentPrefs,
+                monthKey = updatedState.monthKey,
+                notifiedThresholds = updatedState.notifiedThresholds
             )
-        }
-
-        if (prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
-            return BackgroundAlertSnapshotResult.Unavailable(
-                mapOf(SensitivePreferenceKey.BANK_SENDERS to CryptoError.RecoveryPending)
-            )
-        }
-
-        val sendersState = readAndDecode(
-            stored = prefs[Keys.BANK_SENDERS],
-            logicalKey = SensitivePreferenceKey.BANK_SENDERS,
-            defaultValue = emptyList(),
-            decoder = { raw -> json.decodeFromString<List<String>>(raw) }
-        )
-        val patternsState = readAndDecode(
-            stored = prefs[Keys.SMS_PATTERNS],
-            logicalKey = SensitivePreferenceKey.SMS_PATTERNS,
-            defaultValue = DefaultSmsPatterns.allDefaults,
-            decoder = { raw ->
-                json.decodeFromString<List<SmsPattern>>(raw).ifEmpty { DefaultSmsPatterns.allDefaults }
-            }
-        )
-        val ignoredState = readAndDecode(
-            stored = prefs[Keys.IGNORED_TX_IDS],
-            logicalKey = SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
-            defaultValue = emptySet(),
-            decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
-        )
-        val thresholdsState = readAndDecode(
-            stored = prefs[Keys.SPENDING_ALERT_THRESHOLDS],
-            logicalKey = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
-            defaultValue = emptyList(),
-            decoder = { raw -> json.decodeFromString<List<Long>>(raw).sorted() }
-        )
-        val notifiedState = readNotifiedAlertState(prefs)
-
-        val unavailable = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
-
-        val senders = when (sendersState) {
-            is PreferenceReadState.Loaded -> sendersState.value
-            is PreferenceReadState.Missing -> sendersState.defaultValue
-            is PreferenceReadState.Unavailable -> {
-                unavailable[sendersState.key] = sendersState.error
-                null
-            }
-        }
-        val patterns = when (patternsState) {
-            is PreferenceReadState.Loaded -> patternsState.value
-            is PreferenceReadState.Missing -> patternsState.defaultValue
-            is PreferenceReadState.Unavailable -> {
-                unavailable[patternsState.key] = patternsState.error
-                null
-            }
-        }
-        val ignoredIds = when (ignoredState) {
-            is PreferenceReadState.Loaded -> ignoredState.value
-            is PreferenceReadState.Missing -> ignoredState.defaultValue
-            is PreferenceReadState.Unavailable -> {
-                unavailable[ignoredState.key] = ignoredState.error
-                null
-            }
-        }
-        val thresholds = when (thresholdsState) {
-            is PreferenceReadState.Loaded -> thresholdsState.value
-            is PreferenceReadState.Missing -> thresholdsState.defaultValue
-            is PreferenceReadState.Unavailable -> {
-                unavailable[thresholdsState.key] = thresholdsState.error
-                null
-            }
-        }
-        val notified = when (notifiedState) {
-            is PreferenceReadState.Loaded -> notifiedState.value
-            is PreferenceReadState.Missing -> notifiedState.defaultValue
-            is PreferenceReadState.Unavailable -> {
-                unavailable[notifiedState.key] = notifiedState.error
-                null
-            }
-        }
-
-        if (unavailable.isNotEmpty() ||
-            senders == null ||
-            patterns == null ||
-            ignoredIds == null ||
-            thresholds == null ||
-            notified == null
         ) {
-            return BackgroundAlertSnapshotResult.Unavailable(unavailable)
+            is PreferenceWriteResult.Success -> Unit
+            is PreferenceWriteResult.Failure -> {
+                return@withLock AlertCommitResult.PersistenceFailed(writeResult)
+            }
         }
 
-        return BackgroundAlertSnapshotResult.Ready(
-            BackgroundAlertSnapshot(
-                bankSenders = senders,
-                smsPatterns = patterns,
-                ignoredTransactionIds = ignoredIds,
-                usePersianDigits = prefs[Keys.PERSIAN_DIGITS] ?: true,
-                alertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false,
-                thresholds = thresholds,
-                notifiedState = notified
-            )
+        if (decision.newlyExceededThresholds.isNotEmpty()) {
+            postNotifications(decision.newlyExceededThresholds, liveSnapshot)
+        }
+
+        AlertCommitResult.Committed(
+            newlyNotifiedThresholds = decision.newlyExceededThresholds,
+            updatedState = updatedState
         )
     }
 
@@ -565,70 +617,50 @@ class PreferencesRepository(
         monthKey: String,
         notifiedThresholds: Set<Long>
     ): PreferenceWriteResult = mutationMutex.withLock {
-        val currentPrefs = try {
-            dataStore.data.first()
-        } catch (_: IOException) {
-            return@withLock PreferenceWriteResult.Failure(
-                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
-                error = null,
-                isStorageError = true
-            )
-        } catch (_: RuntimeException) {
-            return@withLock PreferenceWriteResult.Failure(
-                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
-                error = null,
-                isStorageError = true
-            )
-        }
+        val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock PreferenceWriteResult.Failure(
+            key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+            error = null,
+            isStorageError = true
+        )
+        saveNotifiedAlertStateLocked(
+            currentPrefs = currentPrefs,
+            monthKey = monthKey,
+            notifiedThresholds = notifiedThresholds
+        )
+    }
 
+    /**
+     * Atomically removes [threshold] from the persisted notified alert history if present,
+     * under [mutationMutex], without overwriting unavailable/corrupted history.
+     */
+    suspend fun removeNotifiedThresholdIfPresent(threshold: Long): PreferenceWriteResult = mutationMutex.withLock {
+        val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock PreferenceWriteResult.Failure(
+            key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+            error = null,
+            isStorageError = true
+        )
         if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
             return@withLock PreferenceWriteResult.Failure(
                 key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
                 error = CryptoError.RecoveryPending
             )
         }
-
-        // Preserve undecryptable ciphertext rather than overwriting it silently.
-        checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_MONTH_KEY])?.let { error ->
-            return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
-        }
-        checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_THRESHOLDS])?.let { error ->
-            return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
-        }
-
-        val allowCreateKey = !hasAnyEncryptedEntry(currentPrefs)
-        val encMonth = when (val res = cipher.encrypt(monthKey, allowCreateKey = allowCreateKey)) {
-            is EncryptResult.Success -> res.encodedValue
-            is EncryptResult.Failure -> {
-                return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+        return@withLock when (val state = readNotifiedAlertState(currentPrefs)) {
+            is PreferenceReadState.Loaded -> {
+                if (threshold !in state.value.notifiedThresholds) {
+                    PreferenceWriteResult.Success
+                } else {
+                    saveNotifiedAlertStateLocked(
+                        currentPrefs = currentPrefs,
+                        monthKey = state.value.monthKey,
+                        notifiedThresholds = state.value.notifiedThresholds - threshold
+                    )
+                }
             }
-        }
-        val encThresholds = when (
-            val res = cipher.encrypt(json.encodeToString(notifiedThresholds.toList()), allowCreateKey = allowCreateKey)
-        ) {
-            is EncryptResult.Success -> res.encodedValue
-            is EncryptResult.Failure -> {
-                return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
-            }
-        }
-
-        return@withLock try {
-            dataStore.edit { prefs ->
-                prefs[Keys.NOTIFIED_MONTH_KEY] = encMonth
-                prefs[Keys.NOTIFIED_THRESHOLDS] = encThresholds
-            }
-            PreferenceWriteResult.Success
-        } catch (_: IOException) {
-            PreferenceWriteResult.Failure(
+            is PreferenceReadState.Missing -> PreferenceWriteResult.Success
+            is PreferenceReadState.Unavailable -> PreferenceWriteResult.Failure(
                 key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
-                error = null,
-                isStorageError = true
-            )
-        } catch (_: RuntimeException) {
-            PreferenceWriteResult.Failure(
-                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
-                error = null,
-                isStorageError = true
+                error = state.error
             )
         }
     }
@@ -639,13 +671,14 @@ class PreferencesRepository(
      * Operation order guarantees that the Android Keystore key is NEVER deleted before
      * encrypted DataStore entries have been atomically cleared:
      * 1. Require explicit [userConfirmed] == true.
-     * 2. Serialize against concurrent sensitive writes and migrations via [mutationMutex].
+     * 2. Serialize against concurrent sensitive writes, migrations, and alert commits via [mutationMutex].
      * 3. If a prior recovery already cleared DataStore and left key cleanup pending, resume
      *    idempotently at step 6.
      * 4. Perform a non-destructive Keystore accessibility preflight before clearing DataStore.
-     * 5. Atomically remove all sensitive DataStore keys and persist
-     *    [Keys.RECOVERY_KEY_CLEANUP_PENDING] = true while preserving ordinary UI settings.
-     * 6. Delete the Keystore key alias and clear [Keys.RECOVERY_KEY_CLEANUP_PENDING].
+     * 5. Atomically remove all sensitive DataStore keys, persist [Keys.RECOVERY_KEY_CLEANUP_PENDING] = true,
+     *    and increment [Keys.SENSITIVE_CONFIG_REVISION] while preserving ordinary UI settings.
+     * 6. Delete the Keystore key alias, clear [Keys.RECOVERY_KEY_CLEANUP_PENDING], and increment
+     *    [Keys.SENSITIVE_CONFIG_REVISION].
      */
     suspend fun resetUnrecoverableSensitivePreferences(
         userConfirmed: Boolean
@@ -677,14 +710,16 @@ class PreferencesRepository(
                 is KeyResetResult.Success -> Unit
             }
 
-            // Clear all encrypted sensitive keys and mark pending key cleanup atomically.
-            // If this fails, Keystore key is untouched and original encrypted values remain intact.
+            // Clear all encrypted sensitive keys, mark pending key cleanup, and advance config revision
+            // atomically. If this fails, Keystore key is untouched and original encrypted values remain intact.
             try {
                 dataStore.edit { prefs ->
                     for (spec in sensitiveKeySpecs) {
                         prefs.remove(spec.prefKey)
                     }
                     prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] = true
+                    val currentRev = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+                    prefs[Keys.SENSITIVE_CONFIG_REVISION] = currentRev + 1L
                 }
             } catch (_: IOException) {
                 return@withLock RecoveryResult.DataStoreClearFailed
@@ -727,6 +762,8 @@ class PreferencesRepository(
         return try {
             dataStore.edit { prefs ->
                 prefs.remove(Keys.RECOVERY_KEY_CLEANUP_PENDING)
+                val currentRev = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+                prefs[Keys.SENSITIVE_CONFIG_REVISION] = currentRev + 1L
             }
             RecoveryResult.Success
         } catch (_: IOException) {
@@ -736,26 +773,77 @@ class PreferencesRepository(
         }
     }
 
+    /**
+     * Internal lock-aware helper for persisting notification deduplication state.
+     * MUST ONLY be invoked while [mutationMutex] is already held.
+     */
+    private suspend fun saveNotifiedAlertStateLocked(
+        currentPrefs: Preferences,
+        monthKey: String,
+        notifiedThresholds: Set<Long>
+    ): PreferenceWriteResult {
+        if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = CryptoError.RecoveryPending
+            )
+        }
+
+        // Preserve undecryptable ciphertext rather than overwriting it silently.
+        checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_MONTH_KEY])?.let { error ->
+            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+        }
+        checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_THRESHOLDS])?.let { error ->
+            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+        }
+
+        val allowCreateKey = !hasAnyEncryptedEntry(currentPrefs)
+        val encMonth = when (val res = cipher.encrypt(monthKey, allowCreateKey = allowCreateKey)) {
+            is EncryptResult.Success -> res.encodedValue
+            is EncryptResult.Failure -> {
+                return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+            }
+        }
+        val encThresholds = when (
+            val res = cipher.encrypt(json.encodeToString(notifiedThresholds.toList()), allowCreateKey = allowCreateKey)
+        ) {
+            is EncryptResult.Success -> res.encodedValue
+            is EncryptResult.Failure -> {
+                return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+            }
+        }
+
+        return try {
+            dataStore.edit { prefs ->
+                prefs[Keys.NOTIFIED_MONTH_KEY] = encMonth
+                prefs[Keys.NOTIFIED_THRESHOLDS] = encThresholds
+            }
+            PreferenceWriteResult.Success
+        } catch (_: IOException) {
+            PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isStorageError = true
+            )
+        } catch (_: RuntimeException) {
+            PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isStorageError = true
+            )
+        }
+    }
+
     private suspend fun writeSensitive(
         prefKey: Preferences.Key<String>,
         logicalKey: SensitivePreferenceKey,
         plaintext: String
     ): PreferenceWriteResult = mutationMutex.withLock {
-        val currentPrefs = try {
-            dataStore.data.first()
-        } catch (_: IOException) {
-            return@withLock PreferenceWriteResult.Failure(
-                key = logicalKey,
-                error = null,
-                isStorageError = true
-            )
-        } catch (_: RuntimeException) {
-            return@withLock PreferenceWriteResult.Failure(
-                key = logicalKey,
-                error = null,
-                isStorageError = true
-            )
-        }
+        val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock PreferenceWriteResult.Failure(
+            key = logicalKey,
+            error = null,
+            isStorageError = true
+        )
 
         if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
             return@withLock PreferenceWriteResult.Failure(
@@ -778,6 +866,8 @@ class PreferencesRepository(
         return@withLock try {
             dataStore.edit { prefs ->
                 prefs[prefKey] = encrypted
+                val currentRev = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+                prefs[Keys.SENSITIVE_CONFIG_REVISION] = currentRev + 1L
             }
             PreferenceWriteResult.Success
         } catch (_: IOException) {
@@ -793,6 +883,131 @@ class PreferencesRepository(
                 isStorageError = true
             )
         }
+    }
+
+    private suspend fun readCurrentPrefsOrNull(): Preferences? {
+        return try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun buildSensitiveSnapshot(prefs: Preferences): SensitivePreferencesSnapshot {
+        val sendersState = readAndDecode(
+            stored = prefs[Keys.BANK_SENDERS],
+            logicalKey = SensitivePreferenceKey.BANK_SENDERS,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<String>>(raw) }
+        )
+        val patternsState = readAndDecode(
+            stored = prefs[Keys.SMS_PATTERNS],
+            logicalKey = SensitivePreferenceKey.SMS_PATTERNS,
+            defaultValue = DefaultSmsPatterns.allDefaults,
+            decoder = { raw ->
+                json.decodeFromString<List<SmsPattern>>(raw).ifEmpty { DefaultSmsPatterns.allDefaults }
+            }
+        )
+        val ignoredState = readAndDecode(
+            stored = prefs[Keys.IGNORED_TX_IDS],
+            logicalKey = SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
+            defaultValue = emptySet(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
+        )
+        val thresholdsState = readAndDecode(
+            stored = prefs[Keys.SPENDING_ALERT_THRESHOLDS],
+            logicalKey = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<Long>>(raw).sorted() }
+        )
+        val notifiedState = readNotifiedAlertState(prefs)
+
+        return SensitivePreferencesSnapshot(
+            bankSenders = sendersState,
+            smsPatterns = patternsState,
+            ignoredTransactionIds = ignoredState,
+            spendingAlertThresholds = thresholdsState,
+            notifiedAlertState = notifiedState,
+            pendingKeyCleanup = prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true,
+            configRevision = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+        )
+    }
+
+    private fun buildBackgroundAlertSnapshot(prefs: Preferences): BackgroundAlertSnapshotResult {
+        val snapshot = buildSensitiveSnapshot(prefs)
+        if (snapshot.pendingKeyCleanup) {
+            return BackgroundAlertSnapshotResult.Unavailable(
+                mapOf(SensitivePreferenceKey.BANK_SENDERS to CryptoError.RecoveryPending)
+            )
+        }
+
+        val unavailable = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
+
+        val senders = when (val state = snapshot.bankSenders) {
+            is PreferenceReadState.Loaded -> state.value
+            is PreferenceReadState.Missing -> state.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[state.key] = state.error
+                null
+            }
+        }
+        val patterns = when (val state = snapshot.smsPatterns) {
+            is PreferenceReadState.Loaded -> state.value
+            is PreferenceReadState.Missing -> state.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[state.key] = state.error
+                null
+            }
+        }
+        val ignoredIds = when (val state = snapshot.ignoredTransactionIds) {
+            is PreferenceReadState.Loaded -> state.value
+            is PreferenceReadState.Missing -> state.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[state.key] = state.error
+                null
+            }
+        }
+        val thresholds = when (val state = snapshot.spendingAlertThresholds) {
+            is PreferenceReadState.Loaded -> state.value
+            is PreferenceReadState.Missing -> state.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[state.key] = state.error
+                null
+            }
+        }
+        val notified = when (val state = snapshot.notifiedAlertState) {
+            is PreferenceReadState.Loaded -> state.value
+            is PreferenceReadState.Missing -> state.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[state.key] = state.error
+                null
+            }
+        }
+
+        if (unavailable.isNotEmpty() ||
+            senders == null ||
+            patterns == null ||
+            ignoredIds == null ||
+            thresholds == null ||
+            notified == null
+        ) {
+            return BackgroundAlertSnapshotResult.Unavailable(unavailable)
+        }
+
+        return BackgroundAlertSnapshotResult.Ready(
+            BackgroundAlertSnapshot(
+                bankSenders = senders,
+                smsPatterns = patterns,
+                ignoredTransactionIds = ignoredIds,
+                usePersianDigits = prefs[Keys.PERSIAN_DIGITS] ?: true,
+                alertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false,
+                thresholds = thresholds,
+                notifiedState = notified,
+                configRevision = snapshot.configRevision
+            )
+        )
     }
 
     private fun checkExistingNotCorrupted(existingStored: String?): CryptoError? {
