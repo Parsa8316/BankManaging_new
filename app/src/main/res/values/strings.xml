@@ -177,6 +177,10 @@
     <string name="alerts_notification_body">هزینه‌های %1$s به %2$s رسید و از مبلغ تعیین‌شده (%3$s) بیشتر شد.</string>
     <string name="alerts_test_notification_title">تست هشدار مدیریت بانک</string>
     <string name="alerts_test_notification_body">نوتیفیکیشن‌های هشدار هزینه ماهانه به‌درستی فعال هستند. هزینه فعلی ماه جاری: %1$s</string>
+    <string name="alerts_public_notification_title">مدیریت بانک</string>
+    <string name="alerts_public_notification_body">مجموع هزینه‌ها به یکی از سقف‌های تعیین‌شده رسید. برای مشاهده جزئیات برنامه را باز کنید.</string>
+    <string name="alerts_public_test_notification_body">اعلان جدیدی از مدیریت بانک دارید. برای مشاهده جزئیات برنامه را باز کنید.</string>
+    <string name="editor_error_invalid_regex">الگوی Regex نامعتبر یا ناایمن است (از تکرارهای تودرتو پرهیز کنید).</string>
 
     <!-- Expense Pie Chart -->
     <string name="chart_expense_title">توزیع هزینه‌ها بر اساس دسته‌بندی</string>

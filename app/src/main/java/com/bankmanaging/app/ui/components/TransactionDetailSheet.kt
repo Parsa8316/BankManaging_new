@@ -35,13 +35,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -62,7 +67,7 @@ fun TransactionDetailSheet(
     onCopied: () -> Unit
 ) {
     val financial = LocalFinancialColors.current
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val (accentColor, containerColor, icon) = when (transaction.kind) {
@@ -290,7 +295,18 @@ fun TransactionDetailSheet(
             ) {
                 OutlinedButton(
                     onClick = {
-                        clipboard.setText(AnnotatedString(transaction.rawMessage))
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = ClipData.newPlainText("sms_message", transaction.rawMessage).apply {
+                            description.extras = PersistableBundle().apply {
+                                val sensitiveKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    ClipDescription.EXTRA_IS_SENSITIVE
+                                } else {
+                                    "android.content.extra.IS_SENSITIVE"
+                                }
+                                putBoolean(sensitiveKey, true)
+                            }
+                        }
+                        cm?.setPrimaryClip(clip)
                         onCopied()
                     },
                     modifier = Modifier

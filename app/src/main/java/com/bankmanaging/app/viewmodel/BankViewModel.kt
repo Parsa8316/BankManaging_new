@@ -73,6 +73,11 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     init {
         SpendingAlertNotifier.ensureChannel(appContext)
 
+        // Safely migrate any pre-existing plaintext sensitive prefs to Keystore-encrypted form
+        viewModelScope.launch {
+            prefsRepository.migrateLegacySensitivePrefsIfNeeded()
+        }
+
         // Observe SMS source preferences (senders & patterns) -> re-read SMS inbox
         viewModelScope.launch {
             combine(
@@ -235,8 +240,8 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
                 continue
             }
             when (tx.kind) {
-                TransactionKind.INCOME -> sumIncome += tx.amountToman
-                TransactionKind.OUTCOME -> sumOutcome += tx.amountToman
+                TransactionKind.INCOME -> sumIncome = SmsParser.safeAdd(sumIncome, tx.amountToman)
+                TransactionKind.OUTCOME -> sumOutcome = SmsParser.safeAdd(sumOutcome, tx.amountToman)
                 TransactionKind.OTHER -> Unit
             }
         }
@@ -246,12 +251,13 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             ?.balanceToman
 
         val (monthStart, monthEnd) = PersianDate.currentMonthRange()
-        val currentMonthOutcome = all
-            .asSequence()
-            .filter { it.id !in ignoredIds }
-            .filter { it.kind == TransactionKind.OUTCOME }
-            .filter { it.persianDate >= monthStart && it.persianDate <= monthEnd }
-            .sumOf { it.amountToman }
+        var currentMonthOutcome = 0L
+        for (tx in all) {
+            if (tx.id in ignoredIds) continue
+            if (tx.kind != TransactionKind.OUTCOME) continue
+            if (tx.persianDate < monthStart || tx.persianDate > monthEnd) continue
+            currentMonthOutcome = SmsParser.safeAdd(currentMonthOutcome, tx.amountToman)
+        }
 
         val banks = all.map { it.bankName }.filter { it.isNotBlank() }.distinct().sorted()
         val types = all.map { it.type }.filter { it.isNotBlank() }.distinct().sorted()
@@ -455,11 +461,14 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addBankSender(rawInput: String): String? {
-        val trimmed = rawInput.trim()
+        val trimmed = SmsParser.sanitizeInput(rawInput, SmsParser.MAX_SENDER_LENGTH).trim()
         if (trimmed.isEmpty()) {
             return "لطفاً شماره یا نام فرستنده پیامک را وارد کنید."
         }
         val normalized = SmsParser.normalizeSender(trimmed)
+        if (!SmsParser.isValidSender(normalized)) {
+            return "شماره یا نام فرستنده باید حداقل ۲ کاراکتر معتبر داشته باشد."
+        }
         val existing = _uiState.value.bankSenders
         if (existing.any { SmsParser.normalizeSender(it).equals(normalized, ignoreCase = true) }) {
             return "این فرستنده قبلاً اضافه شده است."

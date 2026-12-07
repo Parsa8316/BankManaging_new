@@ -37,8 +37,8 @@ class SmsRepository(private val context: Context) {
             .filter { it.isEnabled && !it.isBuiltIn }
             .flatMap { it.senderKeywords }
         val effectiveSenders = (senders + patternSenders)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+            .map { SmsParser.sanitizeInput(it, SmsParser.MAX_SENDER_LENGTH).trim() }
+            .filter { SmsParser.isValidSender(it) }
             .distinct()
 
         if (effectiveSenders.isEmpty()) return@withContext emptyList()
@@ -51,7 +51,7 @@ class SmsRepository(private val context: Context) {
             Telephony.Sms.DATE
         )
 
-        runCatching {
+        try {
             context.contentResolver.query(
                 Telephony.Sms.Inbox.CONTENT_URI,
                 projection,
@@ -65,12 +65,14 @@ class SmsRepository(private val context: Context) {
                 val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
 
                 while (cursor.moveToNext()) {
-                    val address = if (addressIdx >= 0) cursor.getString(addressIdx).orEmpty() else ""
-                    if (address.isBlank()) continue
+                    val rawAddress = if (addressIdx >= 0) cursor.getString(addressIdx).orEmpty() else ""
+                    val address = SmsParser.sanitizeInput(rawAddress, SmsParser.MAX_SENDER_LENGTH).trim()
+                    if (!SmsParser.isValidSender(address)) continue
 
                     if (effectiveSenders.any { sender -> SmsParser.senderMatches(address, sender) }) {
                         val id = if (idIdx >= 0) cursor.getLong(idIdx) else rawMessages.size.toLong()
-                        val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                        val rawBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                        val body = SmsParser.sanitizeInput(rawBody, SmsParser.MAX_SMS_LENGTH)
                         val timestamp = if (dateIdx >= 0) cursor.getLong(dateIdx) else System.currentTimeMillis()
                         if (body.isNotBlank()) {
                             rawMessages.add(RawSmsMessage(id, address, body, timestamp))
@@ -78,6 +80,11 @@ class SmsRepository(private val context: Context) {
                     }
                 }
             }
+        } catch (_: SecurityException) {
+            // Permission may have been revoked mid-query; return safely without logging SMS content.
+            return@withContext emptyList()
+        } catch (_: RuntimeException) {
+            // Malformed cursor row or content provider error; fail safely without crashing or logging.
         }
 
         rawMessages.map { raw ->

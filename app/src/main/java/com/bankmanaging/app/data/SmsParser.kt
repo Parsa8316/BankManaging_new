@@ -10,8 +10,43 @@ import com.bankmanaging.app.model.TransactionKind
 
 object SmsParser {
 
+    const val MAX_SMS_LENGTH = 4_000
+    const val MAX_SMS_LINES = 60
+    const val MAX_SENDER_LENGTH = 64
+
+    // 10 quadrillion Rials (= 1 quadrillion Tomans) — far above any realistic transaction
+    // while rejecting 18+ digit reference/tracking numbers and preventing Long sum overflows.
+    private const val MAX_VALID_RAW_AMOUNT = 10_000_000_000_000_000L
+
+    // Precompiled built-in regexes (compiled once, never recompiled per SMS)
+    private val SIGN_INCOME_REGEX = Regex("""[\d,]+\s*\+|\+\s*[\d,]{4,}""")
+    private val SIGN_OUTCOME_REGEX = Regex("""[\d,]+\s*-|-\s*[\d,]{4,}""")
+    private val DIGITS_TOKEN_REGEX = Regex("""[\d,]{2,}""")
+    private val CURRENCY_MATCH_REGEX = Regex("""([\d,]{2,})\s*[-+]?\s*(?:ریال|تومان)""")
+    private val COMMA_NUMBER_REGEX = Regex("""\d{1,3}(?:,\d{3})+""")
+    private val STANDALONE_NUMBER_REGEX = Regex("""(?<![/.\-:])\b\d{3,15}\b(?![/.\-:])""")
+    private val TIME_REGEX = Regex("""(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?!\d)""")
+
+    fun safeAdd(a: Long, b: Long): Long {
+        if (b > 0L && a > Long.MAX_VALUE - b) return Long.MAX_VALUE
+        if (b < 0L && a < Long.MIN_VALUE - b) return Long.MIN_VALUE
+        return a + b
+    }
+
+    fun sanitizeInput(raw: String, maxLength: Int = MAX_SMS_LENGTH): String {
+        val bounded = if (raw.length > maxLength) raw.substring(0, maxLength) else raw
+        val sb = StringBuilder(bounded.length)
+        for (ch in bounded) {
+            if (ch == '\n' || ch == '\r' || ch == '\t' || ch.code >= 0x20) {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     fun normalizePersianText(input: String): String {
-        val latin = PersianDate.toLatinDigits(input)
+        val sanitized = sanitizeInput(input)
+        val latin = PersianDate.toLatinDigits(sanitized)
         return latin
             .replace('ي', 'ی')
             .replace('ك', 'ک')
@@ -24,9 +59,11 @@ object SmsParser {
     }
 
     fun normalizeSender(sender: String): String {
-        val cleaned = normalizePersianText(sender)
+        val cleaned = normalizePersianText(sanitizeInput(sender, MAX_SENDER_LENGTH))
             .replace(" ", "")
             .replace("-", "")
+            .replace("\n", "")
+            .replace("\r", "")
             .trim()
         return when {
             cleaned.startsWith("+98") -> cleaned
@@ -37,14 +74,26 @@ object SmsParser {
         }
     }
 
+    fun isValidSender(sender: String): Boolean {
+        val normalized = normalizeSender(sender)
+        if (normalized.length < 2 || normalized.length > MAX_SENDER_LENGTH) return false
+        val stripped = normalized.removePrefix("+98").removePrefix("+").removePrefix("0")
+        return stripped.count { it.isLetterOrDigit() } >= 2
+    }
+
     fun senderMatches(address: String, configuredSender: String): Boolean {
         if (address.isBlank() || configuredSender.isBlank()) return false
         val normAddress = normalizeSender(address).lowercase()
         val normConfig = normalizeSender(configuredSender).lowercase()
+        if (normAddress.isEmpty() || normConfig.isEmpty()) return false
+        if (normAddress == normConfig) return true
+
+        val strippedAddress = normAddress.removePrefix("+98").removePrefix("+").removePrefix("0")
+        val strippedConfig = normConfig.removePrefix("+98").removePrefix("+").removePrefix("0")
+        if (strippedConfig.length < 2 || strippedAddress.length < 2) return false
+
         if (normAddress.contains(normConfig) || normConfig.contains(normAddress)) return true
-        val strippedAddress = normAddress.removePrefix("+98").removePrefix("0")
-        val strippedConfig = normConfig.removePrefix("+98").removePrefix("0")
-        return strippedConfig.isNotEmpty() && strippedAddress.contains(strippedConfig)
+        return strippedAddress.contains(strippedConfig)
     }
 
     fun parseMessage(
@@ -54,10 +103,12 @@ object SmsParser {
         timestampMillis: Long,
         patterns: List<SmsPattern>
     ): BankTransaction {
+        val boundedMessage = sanitizeInput(rawMessage, MAX_SMS_LENGTH)
+        val boundedSender = sanitizeInput(senderAddress, MAX_SENDER_LENGTH).trim()
         val enabledPatterns = patterns.filter { it.isEnabled }
-        val pattern = selectBestPattern(rawMessage, senderAddress, enabledPatterns)
+        val pattern = selectBestPattern(boundedMessage, boundedSender, enabledPatterns)
             ?: DefaultSmsPatterns.generalIranBank
-        return parseWithPattern(id, rawMessage, senderAddress, timestampMillis, pattern)
+        return parseWithPattern(id, boundedMessage, boundedSender, timestampMillis, pattern)
     }
 
     fun selectBestPattern(
@@ -108,15 +159,18 @@ object SmsParser {
         timestampMillis: Long,
         pattern: SmsPattern
     ): BankTransaction {
-        val normMessage = normalizePersianText(rawMessage)
+        val boundedMessage = sanitizeInput(rawMessage, MAX_SMS_LENGTH)
+        val boundedSender = sanitizeInput(senderAddress, MAX_SENDER_LENGTH).trim()
+        val normMessage = normalizePersianText(boundedMessage)
         val rows = normMessage
             .lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+            .take(MAX_SMS_LINES)
 
         val kind = classifyKind(normMessage, rows, pattern)
         val typeLabel = extractType(rows, normMessage, kind, pattern)
-        val bankName = extractBankName(rows, senderAddress, pattern)
+        val bankName = extractBankName(rows, boundedSender, pattern)
 
         val rawAmount = extractMoney(
             rows = rows,
@@ -143,8 +197,9 @@ object SmsParser {
         val amountToman = convertToToman(rawAmount ?: 0L, unitInText)
         val balanceToman = rawBalance?.let { convertToToman(it, unitInText) }
 
-        val fallbackDate = PersianDate.fromTimestamp(timestampMillis)
-        val (fallbackHour, fallbackMinute) = PersianDate.timeFromTimestamp(timestampMillis)
+        val safeTimestamp = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis()
+        val fallbackDate = PersianDate.fromTimestamp(safeTimestamp)
+        val (fallbackHour, fallbackMinute) = PersianDate.timeFromTimestamp(safeTimestamp)
 
         val extractedDate = extractDate(rows, normMessage, pattern.dateLineIndex) ?: fallbackDate
         val (hour, minute) = extractTime(rows, normMessage, pattern.timeLineIndex)
@@ -157,12 +212,12 @@ object SmsParser {
             amountToman = amountToman,
             balanceToman = balanceToman,
             persianDate = extractedDate,
-            hour = hour,
-            minute = minute,
-            timestampMillis = timestampMillis,
+            hour = hour.coerceIn(0, 23),
+            minute = minute.coerceIn(0, 59),
+            timestampMillis = safeTimestamp,
             bankName = bankName,
-            senderAddress = senderAddress,
-            rawMessage = rawMessage.trim(),
+            senderAddress = boundedSender,
+            rawMessage = boundedMessage.trim(),
             matchedPatternName = pattern.name
         )
     }
@@ -208,10 +263,10 @@ object SmsParser {
         if (fullOutcome && !fullIncome) return TransactionKind.OUTCOME
 
         // Sign heuristic for banks like Mellat/Melli using + or - adjacent to amount
-        if (Regex("""[\d,]+\s*\+|\+\s*[\d,]{4,}""").containsMatchIn(normMessage)) {
+        if (SIGN_INCOME_REGEX.containsMatchIn(normMessage)) {
             return TransactionKind.INCOME
         }
-        if (Regex("""[\d,]+\s*-|-\s*[\d,]{4,}""").containsMatchIn(normMessage)) {
+        if (SIGN_OUTCOME_REGEX.containsMatchIn(normMessage)) {
             return TransactionKind.OUTCOME
         }
 
@@ -283,13 +338,13 @@ object SmsParser {
         excludeKeywords: List<String>,
         isBalance: Boolean
     ): Long? {
-        // Mode 1: Explicit Regex
+        // Mode 1: Explicit Regex (validated and step/time-budgeted against ReDoS)
         if (mode == ExtractionMode.REGEX && regexStr.isNotBlank()) {
-            runCatching {
-                val match = Regex(normalizePersianText(regexStr)).find(fullText)
-                val groupValue = match?.groupValues?.getOrNull(1) ?: match?.value
-                groupValue?.let { parseLongFromNumberToken(it) }
-            }.getOrNull()?.let { return it }
+            val normalizedRegex = normalizePersianText(regexStr)
+            val matchedToken = SafeRegex.findFirstGroupOrMatch(normalizedRegex, fullText)
+            if (matchedToken != null) {
+                parseLongFromNumberToken(matchedToken)?.let { return it }
+            }
         }
 
         // Mode 2: Explicit Line Index (1-based)
@@ -335,7 +390,7 @@ object SmsParser {
 
         // Look right after keyword first (e.g., "موجودی: 12,500,000 ریال")
         val after = line.substring((kwIdx + keywordLower.length).coerceAtMost(line.length))
-        val afterMatch = Regex("""[\d,]{2,}""").find(after)
+        val afterMatch = DIGITS_TOKEN_REGEX.find(after)
         if (afterMatch != null) {
             val value = parseLongFromNumberToken(afterMatch.value)
             if (value != null && !looksLikeDateOrAccount(afterMatch.value, after, afterMatch.range)) {
@@ -345,7 +400,7 @@ object SmsParser {
 
         // Otherwise look right before keyword (e.g., "12,500,000 ریال")
         val before = line.substring(0, kwIdx)
-        val beforeMatch = Regex("""[\d,]{2,}""").findAll(before).lastOrNull()
+        val beforeMatch = DIGITS_TOKEN_REGEX.findAll(before).lastOrNull()
         if (beforeMatch != null) {
             val value = parseLongFromNumberToken(beforeMatch.value)
             if (value != null && !looksLikeDateOrAccount(beforeMatch.value, before, beforeMatch.range)) {
@@ -357,17 +412,17 @@ object SmsParser {
 
     private fun extractBestMoneyFromLine(line: String): Long? {
         // Prefer number directly before ریال or تومان
-        val currencyMatch = Regex("""([\d,]{2,})\s*[-+]?\s*(?:ریال|تومان)""").find(line)
+        val currencyMatch = CURRENCY_MATCH_REGEX.find(line)
         if (currencyMatch != null) {
             parseLongFromNumberToken(currencyMatch.groupValues[1])?.let { return it }
         }
         // Prefer comma-formatted numbers (very characteristic of currency in Iranian SMS)
-        val commaMatch = Regex("""\d{1,3}(?:,\d{3})+""").find(line)
+        val commaMatch = COMMA_NUMBER_REGEX.find(line)
         if (commaMatch != null) {
             parseLongFromNumberToken(commaMatch.value)?.let { return it }
         }
         // Fallback: first standalone number that is not part of a date/time
-        val candidates = Regex("""(?<![/.\-:])\b\d{3,15}\b(?![/.\-:])""").findAll(line)
+        val candidates = STANDALONE_NUMBER_REGEX.findAll(line)
         for (c in candidates) {
             parseLongFromNumberToken(c.value)?.let { return it }
         }
@@ -385,7 +440,10 @@ object SmsParser {
 
     private fun parseLongFromNumberToken(token: String): Long? {
         val digitsOnly = token.replace(",", "").replace(" ", "").trim()
-        return digitsOnly.toLongOrNull()
+        if (digitsOnly.isEmpty() || digitsOnly.length > 17) return null
+        val parsed = digitsOnly.toLongOrNull() ?: return null
+        if (parsed < 0L || parsed > MAX_VALID_RAW_AMOUNT) return null
+        return parsed
     }
 
     private fun detectCurrencyOverride(normMessage: String, defaultUnit: CurrencyUnit): CurrencyUnit {
@@ -397,6 +455,7 @@ object SmsParser {
     }
 
     private fun convertToToman(rawAmount: Long, unit: CurrencyUnit): Long {
+        if (rawAmount <= 0L) return 0L
         return when (unit) {
             CurrencyUnit.RIAL -> rawAmount / 10L
             CurrencyUnit.TOMAN -> rawAmount
@@ -415,22 +474,21 @@ object SmsParser {
     }
 
     private fun extractTime(rows: List<String>, normMessage: String, timeLineIndex: Int): Pair<Int, Int>? {
-        val timeRegex = Regex("""(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?!\d)""")
         if (timeLineIndex > 0 && timeLineIndex <= rows.size) {
-            timeRegex.find(rows[timeLineIndex - 1])?.let { m ->
+            TIME_REGEX.find(rows[timeLineIndex - 1])?.let { m ->
                 val h = m.groupValues[1].toIntOrNull()
                 val min = m.groupValues[2].toIntOrNull()
                 if (h != null && min != null) return h to min
             }
         }
         for (i in rows.indices.reversed()) {
-            timeRegex.find(rows[i])?.let { m ->
+            TIME_REGEX.find(rows[i])?.let { m ->
                 val h = m.groupValues[1].toIntOrNull()
                 val min = m.groupValues[2].toIntOrNull()
                 if (h != null && min != null) return h to min
             }
         }
-        return timeRegex.find(normMessage)?.let { m ->
+        return TIME_REGEX.find(normMessage)?.let { m ->
             val h = m.groupValues[1].toIntOrNull()
             val min = m.groupValues[2].toIntOrNull()
             if (h != null && min != null) h to min else null

@@ -2,6 +2,7 @@ package com.bankmanaging.app.data
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -43,6 +44,7 @@ object SpendingAlertNotifier {
                 ).apply {
                     description = context.getString(R.string.alerts_channel_desc)
                     enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -51,8 +53,9 @@ object SpendingAlertNotifier {
 
     /**
      * Checks all configured thresholds against [currentMonthOutcome].
-     * Sends a notification for each newly exceeded threshold (in ascending order) and returns
-     * the updated set of notified thresholds for [currentMonthKey], or null if nothing changed.
+     * Sends a privacy-hardened notification (VISIBILITY_PRIVATE with a generic public version
+     * for the lock screen so no financial amounts leak) for each newly exceeded threshold
+     * and returns the updated set of notified thresholds for [currentMonthKey], or null if unchanged.
      */
     @SuppressLint("MissingPermission")
     fun evaluateAndNotify(
@@ -93,10 +96,16 @@ object SpendingAlertNotifier {
         val manager = NotificationManagerCompat.from(context)
         val openAppIntent = createOpenAppPendingIntent(context)
         val formattedOutcome = Formatters.formatToman(currentMonthOutcome, persianDigits)
+        val publicNotification = buildPublicNotification(
+            context = context,
+            title = context.getString(R.string.alerts_public_notification_title),
+            body = context.getString(R.string.alerts_public_notification_body),
+            openAppIntent = openAppIntent
+        )
 
         for (threshold in newlyExceeded) {
             val formattedThreshold = Formatters.formatToman(threshold, persianDigits)
-            val body = context.getString(
+            val privateBody = context.getString(
                 R.string.alerts_notification_body,
                 monthLabel,
                 formattedOutcome,
@@ -105,10 +114,12 @@ object SpendingAlertNotifier {
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification_alert)
                 .setContentTitle(context.getString(R.string.alerts_notification_title))
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentText(privateBody)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(privateBody))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
                 .setAutoCancel(true)
                 .setGroup(GROUP_KEY)
                 .setContentIntent(openAppIntent)
@@ -133,24 +144,52 @@ object SpendingAlertNotifier {
         if (!hasNotificationPermission(context)) return false
         ensureChannel(context)
 
-        val body = context.getString(
+        val openAppIntent = createOpenAppPendingIntent(context)
+        val publicNotification = buildPublicNotification(
+            context = context,
+            title = context.getString(R.string.alerts_public_notification_title),
+            body = context.getString(R.string.alerts_public_test_notification_body),
+            openAppIntent = openAppIntent
+        )
+        val privateBody = context.getString(
             R.string.alerts_test_notification_body,
             Formatters.formatToman(currentMonthOutcome, persianDigits)
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_alert)
             .setContentTitle(context.getString(R.string.alerts_test_notification_title))
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentText(privateBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(privateBody))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setAutoCancel(true)
-            .setContentIntent(createOpenAppPendingIntent(context))
+            .setContentIntent(openAppIntent)
             .build()
 
         return runCatching {
             NotificationManagerCompat.from(context).notify(TEST_NOTIFICATION_ID, notification)
             true
         }.getOrDefault(false)
+    }
+
+    private fun buildPublicNotification(
+        context: Context,
+        title: String,
+        body: String,
+        openAppIntent: PendingIntent
+    ): Notification {
+        return NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_alert)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent)
+            .build()
     }
 
     private fun createOpenAppPendingIntent(context: Context): PendingIntent {

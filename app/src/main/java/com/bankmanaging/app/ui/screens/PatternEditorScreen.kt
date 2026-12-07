@@ -44,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.bankmanaging.app.R
+import com.bankmanaging.app.data.SafeRegex
+import com.bankmanaging.app.data.SmsParser
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.CurrencyUnit
 import com.bankmanaging.app.model.ExtractionMode
@@ -158,6 +160,31 @@ fun PatternEditorScreen(
         sampleSms = sampleSms.trim()
     )
 
+    val amountRegexInvalid = remember(amountMode, amountRegex) {
+        amountMode == ExtractionMode.REGEX && amountRegex.isNotBlank() &&
+            SafeRegex.validateCustomPattern(SmsParser.normalizePersianText(amountRegex)) !is SafeRegex.ValidationResult.Valid
+    }
+    val balanceRegexInvalid = remember(balanceMode, balanceRegex) {
+        balanceMode == ExtractionMode.REGEX && balanceRegex.isNotBlank() &&
+            SafeRegex.validateCustomPattern(SmsParser.normalizePersianText(balanceRegex)) !is SafeRegex.ValidationResult.Valid
+    }
+
+    fun buildPatternForSave(): SmsPattern {
+        val safeStoredSample = if (existingPattern?.isBuiltIn == true) existingPattern.sampleSms else ""
+        return buildDraftPattern().copy(sampleSms = safeStoredSample)
+    }
+
+    fun attemptSave() {
+        if (name.isBlank()) {
+            nameError = true
+            return
+        }
+        if (amountRegexInvalid || balanceRegexInvalid) {
+            return
+        }
+        onSave(buildPatternForSave())
+    }
+
     val livePreview = remember(
         name, bankDisplayName, senderKeywordsText, bodyKeywordsText, currencyUnit,
         incomeKeywordsText, outcomeKeywordsText, ignoreKeywordsText,
@@ -190,13 +217,7 @@ fun PatternEditorScreen(
                 },
                 actions = {
                     IconButton(
-                        onClick = {
-                            if (name.isBlank()) {
-                                nameError = true
-                            } else {
-                                onSave(buildDraftPattern())
-                            }
-                        },
+                        onClick = { attemptSave() },
                         modifier = Modifier.testTag("editor_save_top_button")
                     ) {
                         Icon(
@@ -348,8 +369,12 @@ fun PatternEditorScreen(
                         ExtractionMode.REGEX -> {
                             OutlinedTextField(
                                 value = amountRegex,
-                                onValueChange = { amountRegex = it },
+                                onValueChange = { amountRegex = it.take(SafeRegex.MAX_PATTERN_LENGTH) },
                                 label = { Text(stringResource(R.string.editor_regex_hint)) },
+                                isError = amountRegexInvalid,
+                                supportingText = if (amountRegexInvalid) {
+                                    { Text(stringResource(R.string.editor_error_invalid_regex)) }
+                                } else null,
                                 singleLine = true,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth()
@@ -385,8 +410,12 @@ fun PatternEditorScreen(
                         ExtractionMode.REGEX -> {
                             OutlinedTextField(
                                 value = balanceRegex,
-                                onValueChange = { balanceRegex = it },
+                                onValueChange = { balanceRegex = it.take(SafeRegex.MAX_PATTERN_LENGTH) },
                                 label = { Text(stringResource(R.string.editor_regex_hint)) },
+                                isError = balanceRegexInvalid,
+                                supportingText = if (balanceRegexInvalid) {
+                                    { Text(stringResource(R.string.editor_error_invalid_regex)) }
+                                } else null,
                                 singleLine = true,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth()
@@ -468,13 +497,7 @@ fun PatternEditorScreen(
                 }
 
                 Button(
-                    onClick = {
-                        if (name.isBlank()) {
-                            nameError = true
-                        } else {
-                            onSave(buildDraftPattern())
-                        }
-                    },
+                    onClick = { attemptSave() },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()

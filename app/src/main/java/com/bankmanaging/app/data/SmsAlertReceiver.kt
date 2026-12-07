@@ -14,24 +14,39 @@ import kotlin.math.abs
 
 class SmsAlertReceiver : BroadcastReceiver() {
 
+    companion object {
+        private const val MAX_SENDERS_PER_BROADCAST = 20
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
 
-        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
+        val messages = try {
+            Telephony.Sms.Intents.getMessagesFromIntent(intent)
+        } catch (_: RuntimeException) {
+            return
+        }
         if (messages.isNullOrEmpty()) return
 
-        // Group multipart SMS messages by sender address
+        // Group multipart SMS messages by validated sender address with bounded body length
         val grouped = linkedMapOf<String, Pair<StringBuilder, Long>>()
         for (sms in messages) {
-            val address = sms.displayOriginatingAddress.orEmpty()
-            val body = sms.messageBody.orEmpty()
-            val timestamp = sms.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
-            if (address.isBlank() || body.isBlank()) continue
+            val rawAddress = sms?.displayOriginatingAddress.orEmpty()
+            val address = SmsParser.sanitizeInput(rawAddress, SmsParser.MAX_SENDER_LENGTH).trim()
+            val bodyPart = sms?.messageBody.orEmpty()
+            val timestamp = sms?.timestampMillis?.takeIf { it > 0L } ?: System.currentTimeMillis()
+            if (!SmsParser.isValidSender(address) || bodyPart.isBlank()) continue
+
             val existing = grouped[address]
             if (existing == null) {
-                grouped[address] = StringBuilder(body) to timestamp
+                if (grouped.size >= MAX_SENDERS_PER_BROADCAST) continue
+                val boundedInitial = SmsParser.sanitizeInput(bodyPart, SmsParser.MAX_SMS_LENGTH)
+                grouped[address] = StringBuilder(boundedInitial) to timestamp
             } else {
-                existing.first.append(body)
+                val remaining = SmsParser.MAX_SMS_LENGTH - existing.first.length
+                if (remaining > 0) {
+                    existing.first.append(SmsParser.sanitizeInput(bodyPart, remaining))
+                }
             }
         }
         if (grouped.isEmpty()) return
@@ -40,78 +55,83 @@ class SmsAlertReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val prefsRepository = PreferencesRepository(appContext)
-                val snapshot = prefsRepository.getBackgroundAlertSnapshot()
-                if (!snapshot.alertsEnabled || snapshot.thresholds.isEmpty()) return@launch
-                if (!SpendingAlertNotifier.hasNotificationPermission(appContext)) return@launch
+                runCatching {
+                    val prefsRepository = PreferencesRepository(appContext)
+                    prefsRepository.migrateLegacySensitivePrefsIfNeeded()
 
-                val patternSenders = snapshot.smsPatterns
-                    .filter { it.isEnabled && !it.isBuiltIn }
-                    .flatMap { it.senderKeywords }
-                val effectiveSenders = (snapshot.bankSenders + patternSenders)
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .distinct()
-                if (effectiveSenders.isEmpty()) return@launch
+                    val snapshot = prefsRepository.getBackgroundAlertSnapshot()
+                    if (!snapshot.alertsEnabled || snapshot.thresholds.isEmpty()) return@runCatching
+                    if (!SpendingAlertNotifier.hasNotificationPermission(appContext)) return@runCatching
 
-                val matchingIncoming = grouped.entries.filter { (address, _) ->
-                    effectiveSenders.any { sender -> SmsParser.senderMatches(address, sender) }
-                }
-                if (matchingIncoming.isEmpty()) return@launch
+                    val patternSenders = snapshot.smsPatterns
+                        .filter { it.isEnabled && !it.isBuiltIn }
+                        .flatMap { it.senderKeywords }
+                    val effectiveSenders = (snapshot.bankSenders + patternSenders)
+                        .map { SmsParser.sanitizeInput(it, SmsParser.MAX_SENDER_LENGTH).trim() }
+                        .filter { SmsParser.isValidSender(it) }
+                        .distinct()
+                    if (effectiveSenders.isEmpty()) return@runCatching
 
-                val smsRepository = SmsRepository(appContext)
-                val inboxTransactions = smsRepository.readBankTransactions(
-                    senders = snapshot.bankSenders,
-                    patterns = snapshot.smsPatterns
-                )
+                    val matchingIncoming = grouped.entries.filter { (address, _) ->
+                        effectiveSenders.any { sender -> SmsParser.senderMatches(address, sender) }
+                    }
+                    if (matchingIncoming.isEmpty()) return@runCatching
 
-                val incomingParsed = matchingIncoming.mapIndexed { idx, (address, pair) ->
-                    SmsParser.parseMessage(
-                        id = -1000L - idx,
-                        rawMessage = pair.first.toString(),
-                        senderAddress = address,
-                        timestampMillis = pair.second,
+                    val smsRepository = SmsRepository(appContext)
+                    val inboxTransactions = smsRepository.readBankTransactions(
+                        senders = snapshot.bankSenders,
                         patterns = snapshot.smsPatterns
                     )
-                }
 
-                // Merge incoming SMS if it hasn't been committed to the system SMS inbox yet
-                val combined = inboxTransactions.toMutableList()
-                for (tx in incomingParsed) {
-                    val alreadyInInbox = inboxTransactions.any { existing ->
-                        existing.rawMessage.trim() == tx.rawMessage.trim() &&
-                            abs(existing.timestampMillis - tx.timestampMillis) < 30_000L
+                    val incomingParsed = matchingIncoming.mapIndexed { idx, (address, pair) ->
+                        SmsParser.parseMessage(
+                            id = -1000L - idx,
+                            rawMessage = pair.first.toString(),
+                            senderAddress = address,
+                            timestampMillis = pair.second,
+                            patterns = snapshot.smsPatterns
+                        )
                     }
-                    if (!alreadyInInbox) {
-                        combined.add(tx)
+
+                    // Merge incoming SMS if it hasn't been committed to the system SMS inbox yet
+                    val combined = inboxTransactions.toMutableList()
+                    for (tx in incomingParsed) {
+                        val alreadyInInbox = inboxTransactions.any { existing ->
+                            existing.rawMessage.trim() == tx.rawMessage.trim() &&
+                                abs(existing.timestampMillis - tx.timestampMillis) < 30_000L
+                        }
+                        if (!alreadyInInbox) {
+                            combined.add(tx)
+                        }
                     }
-                }
 
-                val (monthStart, monthEnd) = PersianDate.currentMonthRange()
-                val today = PersianDate.today()
-                val currentMonthOutcome = combined
-                    .asSequence()
-                    .filter { it.id !in snapshot.ignoredTransactionIds }
-                    .filter { it.kind == TransactionKind.OUTCOME }
-                    .filter { it.persianDate >= monthStart && it.persianDate <= monthEnd }
-                    .sumOf { it.amountToman }
+                    val (monthStart, monthEnd) = PersianDate.currentMonthRange()
+                    val today = PersianDate.today()
+                    var currentMonthOutcome = 0L
+                    for (tx in combined) {
+                        if (tx.id in snapshot.ignoredTransactionIds) continue
+                        if (tx.kind != TransactionKind.OUTCOME) continue
+                        if (tx.persianDate < monthStart || tx.persianDate > monthEnd) continue
+                        currentMonthOutcome = SmsParser.safeAdd(currentMonthOutcome, tx.amountToman)
+                    }
 
-                val updatedNotified = SpendingAlertNotifier.evaluateAndNotify(
-                    context = appContext,
-                    currentMonthOutcome = currentMonthOutcome,
-                    monthLabel = today.formatMonthYear(snapshot.usePersianDigits),
-                    currentMonthKey = today.yearMonthKey(),
-                    alertsEnabled = snapshot.alertsEnabled,
-                    thresholds = snapshot.thresholds,
-                    notifiedState = snapshot.notifiedState,
-                    persianDigits = snapshot.usePersianDigits
-                )
-
-                if (updatedNotified != null) {
-                    prefsRepository.saveNotifiedAlertState(
-                        monthKey = updatedNotified.monthKey,
-                        notifiedThresholds = updatedNotified.notifiedThresholds
+                    val updatedNotified = SpendingAlertNotifier.evaluateAndNotify(
+                        context = appContext,
+                        currentMonthOutcome = currentMonthOutcome,
+                        monthLabel = today.formatMonthYear(snapshot.usePersianDigits),
+                        currentMonthKey = today.yearMonthKey(),
+                        alertsEnabled = snapshot.alertsEnabled,
+                        thresholds = snapshot.thresholds,
+                        notifiedState = snapshot.notifiedState,
+                        persianDigits = snapshot.usePersianDigits
                     )
+
+                    if (updatedNotified != null) {
+                        prefsRepository.saveNotifiedAlertState(
+                            monthKey = updatedNotified.monthKey,
+                            notifiedThresholds = updatedNotified.notifiedThresholds
+                        )
+                    }
                 }
             } finally {
                 pendingResult.finish()
