@@ -310,6 +310,7 @@ fun BankManagingApp(
                                                 onOpenFilter = { navigateToPage(PAGE_FILTER) },
                                                 onOpenSettings = { navigateToPage(PAGE_SETTINGS) },
                                                 onRetryStorageRecovery = { viewModel.retrySensitiveStorageRecovery() },
+                                                onRetryPendingKeyCleanup = { viewModel.retryPendingKeyCleanup() },
                                                 onAnalyzeSingleSms = { sms, sender ->
                                                     viewModel.analyzeMessageWithActivePatterns(sms, sender)
                                                 },
@@ -366,7 +367,10 @@ fun BankManagingApp(
                                                     }
                                                 },
                                                 onRetryStorageRecovery = { viewModel.retrySensitiveStorageRecovery() },
-                                                onResetLockedStorage = { viewModel.resetUnrecoverableSensitivePreferences() }
+                                                onRetryPendingKeyCleanup = { viewModel.retryPendingKeyCleanup() },
+                                                onResetLockedStorage = {
+                                                    viewModel.resetUnrecoverableSensitivePreferences(userConfirmed = true)
+                                                }
                                             )
                                         }
                                     }

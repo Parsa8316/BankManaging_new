@@ -44,6 +44,9 @@ sealed interface CryptoError {
     /** AES-GCM authentication tag verification failed (corrupted, tampered, or mismatched key). */
     data object AuthenticationFailed : CryptoError
 
+    /** A previous recovery cleared DataStore entries, but Keystore key cleanup is still pending. */
+    data object RecoveryPending : CryptoError
+
     /** Any other Keystore provider or JCE cryptographic failure. */
     data object GeneralFailure : CryptoError
 
@@ -76,6 +79,13 @@ interface SensitiveDataCipher {
     fun hasSupportedEnvelope(value: String?): Boolean
     fun encrypt(plaintext: String, allowCreateKey: Boolean = true): EncryptResult
     fun decrypt(encoded: String): DecryptResult
+
+    /**
+     * Non-destructive preflight check verifying the Keystore provider can be loaded before
+     * any destructive DataStore clearing begins. Must NOT delete or modify keys.
+     */
+    fun checkKeystoreAccessibleForCleanup(): KeyResetResult = KeyResetResult.Success
+
     fun resetKey(): KeyResetResult
 }
 
@@ -336,6 +346,22 @@ object KeystoreCrypto : SensitiveDataCipher {
     override fun decrypt(encoded: String): DecryptResult {
         return AesGcmEnvelope.decryptWithKeyProvider(encoded) {
             getExistingSecretKey()
+        }
+    }
+
+    /**
+     * Non-destructive preflight check verifying AndroidKeyStore can be opened before any
+     * DataStore clearing takes place. Never deletes or modifies keys.
+     */
+    override fun checkKeystoreAccessibleForCleanup(): KeyResetResult {
+        return synchronized(keyLock) {
+            try {
+                KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                KeyResetResult.Success
+            } catch (e: Throwable) {
+                if (e is Error) throw e
+                KeyResetResult.Failure(AesGcmEnvelope.mapException(e))
+            }
         }
     }
 

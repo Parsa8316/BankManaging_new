@@ -106,6 +106,7 @@ fun SettingsScreen(
     onRemoveSpendingThreshold: (Long) -> Unit,
     onTestSpendingAlert: () -> Unit,
     onRetryStorageRecovery: () -> Unit = {},
+    onRetryPendingKeyCleanup: () -> Unit = {},
     onResetLockedStorage: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -116,8 +117,13 @@ fun SettingsScreen(
     var patternPendingDelete by remember { mutableStateOf<SmsPattern?>(null) }
     var showResetLockedDialog by remember { mutableStateOf(false) }
 
-    val sendersUnavailable = SensitivePreferenceKey.BANK_SENDERS in uiState.storageStatus.unavailableKeys
-    val thresholdsUnavailable = SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS in uiState.storageStatus.unavailableKeys
+    val pendingCleanup = uiState.storageStatus.pendingKeyCleanup
+    val sendersUnavailable = pendingCleanup ||
+        SensitivePreferenceKey.BANK_SENDERS in uiState.storageStatus.unavailableKeys
+    val patternsUnavailable = pendingCleanup ||
+        SensitivePreferenceKey.SMS_PATTERNS in uiState.storageStatus.unavailableKeys
+    val thresholdsUnavailable = pendingCleanup ||
+        SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS in uiState.storageStatus.unavailableKeys
 
     Box(
         modifier = modifier
@@ -145,6 +151,7 @@ fun SettingsScreen(
                     SettingsStorageErrorCard(
                         status = uiState.storageStatus,
                         onRetry = onRetryStorageRecovery,
+                        onRetryPendingKeyCleanup = onRetryPendingKeyCleanup,
                         onRequestReset = { showResetLockedDialog = true }
                     )
                 }
@@ -308,6 +315,7 @@ fun SettingsScreen(
                         enabled = uiState.spendingAlertsEnabled,
                         thresholds = uiState.spendingAlertThresholds,
                         thresholdsUnavailable = thresholdsUnavailable,
+                        metricsAvailable = uiState.financialMetricsAvailable,
                         currentMonthOutcome = uiState.currentMonthOutcome,
                         persianDigits = uiState.usePersianDigits,
                         onToggleEnabled = onSpendingAlertsToggle,
@@ -363,6 +371,7 @@ fun SettingsScreen(
                             ) {
                                 Button(
                                     onClick = onAddNewPattern,
+                                    enabled = !patternsUnavailable,
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier
                                         .weight(1f)
@@ -374,6 +383,7 @@ fun SettingsScreen(
                                 }
                                 OutlinedButton(
                                     onClick = onResetDefaultPatterns,
+                                    enabled = !patternsUnavailable,
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.testTag("settings_reset_patterns_button")
                                 ) {
@@ -388,15 +398,34 @@ fun SettingsScreen(
                     }
                 }
 
-                items(uiState.smsPatterns, key = { it.id }) { pattern ->
-                    SmsPatternCard(
-                        pattern = pattern,
-                        persianDigits = uiState.usePersianDigits,
-                        onToggle = { enabled -> onTogglePattern(pattern.id, enabled) },
-                        onEdit = { onEditPattern(pattern.id) },
-                        onDuplicate = { onDuplicatePattern(pattern) },
-                        onDelete = { patternPendingDelete = pattern }
-                    )
+                if (patternsUnavailable) {
+                    item(key = "patterns_locked") {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_patterns_locked_card")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.storage_error_patterns_locked),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(18.dp)
+                            )
+                        }
+                    }
+                } else {
+                    items(uiState.smsPatterns, key = { it.id }) { pattern ->
+                        SmsPatternCard(
+                            pattern = pattern,
+                            persianDigits = uiState.usePersianDigits,
+                            onToggle = { enabled -> onTogglePattern(pattern.id, enabled) },
+                            onEdit = { onEditPattern(pattern.id) },
+                            onDuplicate = { onDuplicatePattern(pattern) },
+                            onDelete = { patternPendingDelete = pattern }
+                        )
+                    }
                 }
             }
 
@@ -503,9 +532,11 @@ fun SettingsScreen(
 private fun SettingsStorageErrorCard(
     status: SensitiveStorageStatus,
     onRetry: () -> Unit,
+    onRetryPendingKeyCleanup: () -> Unit,
     onRequestReset: () -> Unit
 ) {
     val bodyRes = when {
+        status.pendingKeyCleanup -> R.string.storage_error_partial_cleanup_body
         status.hasKeyUnavailableError -> R.string.storage_error_key_unavailable_body
         status.unavailableKeys.isNotEmpty() -> R.string.storage_error_unavailable_body
         else -> R.string.storage_error_migration_body
@@ -542,26 +573,37 @@ private fun SettingsStorageErrorCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onRetry,
+            if (status.canRetryPendingKeyCleanup) {
+                Button(
+                    onClick = onRetryPendingKeyCleanup,
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("settings_storage_retry_button")
+                        .fillMaxWidth()
+                        .testTag("settings_complete_cleanup_button")
                 ) {
-                    Text(stringResource(R.string.storage_action_retry))
+                    Text(stringResource(R.string.storage_action_complete_cleanup))
                 }
-                if (status.canOfferControlledReset) {
-                    Button(
-                        onClick = onRequestReset,
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onRetry,
                         modifier = Modifier
                             .weight(1f)
-                            .testTag("settings_storage_reset_button")
+                            .testTag("settings_storage_retry_button")
                     ) {
-                        Text(stringResource(R.string.storage_action_reset_locked))
+                        Text(stringResource(R.string.storage_action_retry))
+                    }
+                    if (status.canOfferControlledReset) {
+                        Button(
+                            onClick = onRequestReset,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_storage_reset_button")
+                        ) {
+                            Text(stringResource(R.string.storage_action_reset_locked))
+                        }
                     }
                 }
             }
@@ -575,6 +617,7 @@ private fun SpendingAlertsCard(
     enabled: Boolean,
     thresholds: List<Long>,
     thresholdsUnavailable: Boolean,
+    metricsAvailable: Boolean,
     currentMonthOutcome: Long,
     persianDigits: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
@@ -674,9 +717,13 @@ private fun SpendingAlertsCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = Formatters.formatToman(currentMonthOutcome, persianDigits),
+                        text = if (metricsAvailable) {
+                            Formatters.formatToman(currentMonthOutcome, persianDigits)
+                        } else {
+                            stringResource(R.string.dashboard_metrics_unavailable_value)
+                        },
                         style = MaterialTheme.typography.titleSmall,
-                        color = financial.outcome,
+                        color = if (metricsAvailable) financial.outcome else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -778,11 +825,15 @@ private fun SpendingAlertsCard(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     thresholds.forEach { threshold ->
-                        val exceeded = currentMonthOutcome > threshold
-                        val progress = if (threshold > 0L) {
+                        val exceeded = metricsAvailable && currentMonthOutcome > threshold
+                        val progress = if (metricsAvailable && threshold > 0L) {
                             (currentMonthOutcome.toFloat() / threshold.toFloat()).coerceIn(0f, 1f)
                         } else 0f
-                        val statusColor = if (exceeded) financial.outcome else financial.income
+                        val statusColor = when {
+                            !metricsAvailable -> MaterialTheme.colorScheme.onSurfaceVariant
+                            exceeded -> financial.outcome
+                            else -> financial.income
+                        }
 
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -810,7 +861,11 @@ private fun SpendingAlertsCard(
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Icon(
-                                            imageVector = if (exceeded) Icons.Rounded.WarningAmber else Icons.Rounded.CheckCircle,
+                                            imageVector = when {
+                                                !metricsAvailable -> Icons.Rounded.Lock
+                                                exceeded -> Icons.Rounded.WarningAmber
+                                                else -> Icons.Rounded.CheckCircle
+                                            },
                                             contentDescription = null,
                                             tint = statusColor,
                                             modifier = Modifier.size(18.dp)
@@ -823,10 +878,10 @@ private fun SpendingAlertsCard(
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                             Text(
-                                                text = if (exceeded) {
-                                                    stringResource(R.string.alerts_threshold_exceeded)
-                                                } else {
-                                                    stringResource(
+                                                text = when {
+                                                    !metricsAvailable -> stringResource(R.string.dashboard_metrics_unavailable_value)
+                                                    exceeded -> stringResource(R.string.alerts_threshold_exceeded)
+                                                    else -> stringResource(
                                                         R.string.alerts_threshold_remaining,
                                                         Formatters.formatToman(
                                                             (threshold - currentMonthOutcome).coerceAtLeast(0L),

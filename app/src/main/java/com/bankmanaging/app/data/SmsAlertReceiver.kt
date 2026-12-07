@@ -58,8 +58,11 @@ class SmsAlertReceiver : BroadcastReceiver() {
                 runCatching {
                     val prefsRepository = PreferencesRepository(appContext)
                     val migrationResult = prefsRepository.migrateLegacySensitivePrefsIfNeeded()
-                    // Continue reading only if legacy preferences remain readable; never overwrite on failure.
-                    if (migrationResult is MigrationResult.Failed && migrationResult.isStorageError) {
+                    // Continue reading only if legacy preferences remain readable and no key cleanup is pending.
+                    if (migrationResult is MigrationResult.Failed &&
+                        (migrationResult.isStorageError ||
+                            migrationResult.failedKeys.values.any { it is CryptoError.RecoveryPending })
+                    ) {
                         return@runCatching
                     }
 

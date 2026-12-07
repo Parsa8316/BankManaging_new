@@ -12,10 +12,21 @@ import com.bankmanaging.app.model.SmsPattern
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import java.io.IOException
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "bank_managing_prefs")
+
+/**
+ * Process-wide serialization lock for all sensitive preference mutations, legacy migrations,
+ * and Keystore recovery operations. Shared across foreground ViewModel and background
+ * BroadcastReceiver repository instances inside the same process.
+ *
+ * Never acquired while collecting DataStore Flows to prevent deadlocks.
+ */
+private val SharedSensitiveStorageMutex = Mutex()
 
 enum class ThemeMode {
     SYSTEM,
@@ -51,13 +62,6 @@ sealed interface PreferenceReadState<out T> {
         val isDecodingError: Boolean = false
     ) : PreferenceReadState<Nothing>
 
-    val valueOrNull: T?
-        get() = when (this) {
-            is Loaded -> value
-            is Missing -> defaultValue
-            is Unavailable -> null
-        }
-
     val isUnavailable: Boolean
         get() = this is Unavailable
 }
@@ -79,6 +83,36 @@ sealed interface MigrationResult {
         val preservedPlaintextCount: Int,
         val isStorageError: Boolean = false
     ) : MigrationResult
+}
+
+sealed interface RecoveryResult {
+    /** Sensitive DataStore entries were cleared and the Keystore key was cleanly removed. */
+    data object Success : RecoveryResult
+
+    /** Destructive recovery was invoked without explicit user confirmation. */
+    data object ConfirmationRequired : RecoveryResult
+
+    /**
+     * Keystore preflight failed before any destructive operation occurred.
+     * Both DataStore encrypted values and the Keystore entry remain untouched.
+     */
+    data class KeystoreUnavailableBeforeClear(val error: CryptoError) : RecoveryResult
+
+    /**
+     * DataStore clearing failed before Keystore key deletion.
+     * The Keystore key was NOT deleted and original encrypted values remain untouched.
+     */
+    data object DataStoreClearFailed : RecoveryResult
+
+    /**
+     * DataStore encrypted entries were cleared and marked as pending key cleanup,
+     * but deleting the Android Keystore key failed. Sensitive writes remain blocked
+     * until [PreferencesRepository.retryPendingKeyCleanup] succeeds.
+     */
+    data class PartialKeyCleanupFailed(val error: CryptoError) : RecoveryResult
+
+    /** An unexpected storage or runtime error interrupted recovery completion. */
+    data class UnexpectedFailure(val error: CryptoError? = null) : RecoveryResult
 }
 
 data class NotifiedAlertState(
@@ -115,16 +149,19 @@ sealed interface BackgroundAlertSnapshotResult {
  * - Unreadable encrypted values are never silently overwritten, deleted, or replaced with defaults.
  * - Save operations fail explicitly if encryption fails and never fall back to plaintext writes.
  * - Legacy plaintext migration is atomic: if any key fails to encrypt, original values remain intact.
+ * - Destructive recovery clears DataStore BEFORE deleting the Keystore key, persists a pending
+ *   key-cleanup marker across interruptions, and serializes against concurrent sensitive mutations.
  */
 class PreferencesRepository(
     private val dataStore: DataStore<Preferences>,
-    private val cipher: SensitiveDataCipher = KeystoreCrypto
+    private val cipher: SensitiveDataCipher = KeystoreCrypto,
+    private val mutationMutex: Mutex = SharedSensitiveStorageMutex
 ) {
 
     constructor(
         context: Context,
         cipher: SensitiveDataCipher = KeystoreCrypto
-    ) : this(context.dataStore, cipher)
+    ) : this(context.dataStore, cipher, SharedSensitiveStorageMutex)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -139,6 +176,9 @@ class PreferencesRepository(
         val SPENDING_ALERT_THRESHOLDS = stringPreferencesKey("spending_alert_thresholds_json")
         val NOTIFIED_MONTH_KEY = stringPreferencesKey("notified_alert_month_key")
         val NOTIFIED_THRESHOLDS = stringPreferencesKey("notified_alert_thresholds_json")
+
+        // Persistent marker set atomically during recovery until Keystore key deletion finishes
+        val RECOVERY_KEY_CLEANUP_PENDING = booleanPreferencesKey("recovery_key_cleanup_pending")
 
         // Ordinary UI / display preferences (stored directly in DataStore)
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -198,6 +238,14 @@ class PreferencesRepository(
         )
     }
 
+    val notifiedAlertState: Flow<PreferenceReadState<NotifiedAlertState>> = dataStore.data.map { prefs ->
+        readNotifiedAlertState(prefs)
+    }
+
+    val pendingKeyCleanup: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true
+    }
+
     val themeMode: Flow<ThemeMode> = dataStore.data.map { prefs ->
         when (prefs[Keys.THEME_MODE]) {
             ThemeMode.LIGHT.name -> ThemeMode.LIGHT
@@ -218,19 +266,34 @@ class PreferencesRepository(
      * Atomically migrates any legacy plaintext sensitive values in DataStore to AES-256-GCM
      * encrypted format without losing existing user data.
      *
+     * - Serialized via [mutationMutex] against concurrent writes and recovery.
+     * - Blocked while [Keys.RECOVERY_KEY_CLEANUP_PENDING] is set.
      * - Already encrypted values (starting with "enc:") are never re-encrypted or modified.
      * - Failed decryptions are never misclassified as legacy plaintext.
      * - All legacy values are encrypted in memory first; if any encryption fails, DataStore is
      *   not edited and every original plaintext value is preserved untouched.
      */
-    suspend fun migrateLegacySensitivePrefsIfNeeded(): MigrationResult {
+    suspend fun migrateLegacySensitivePrefsIfNeeded(): MigrationResult = mutationMutex.withLock {
         val currentPrefs = try {
             dataStore.data.first()
         } catch (_: IOException) {
-            return MigrationResult.Failed(
+            return@withLock MigrationResult.Failed(
                 failedKeys = emptyMap(),
                 preservedPlaintextCount = 0,
                 isStorageError = true
+            )
+        } catch (_: RuntimeException) {
+            return@withLock MigrationResult.Failed(
+                failedKeys = emptyMap(),
+                preservedPlaintextCount = 0,
+                isStorageError = true
+            )
+        }
+
+        if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return@withLock MigrationResult.Failed(
+                failedKeys = mapOf(SensitivePreferenceKey.BANK_SENDERS to CryptoError.RecoveryPending),
+                preservedPlaintextCount = 0
             )
         }
 
@@ -253,7 +316,7 @@ class PreferencesRepository(
         }
 
         if (candidates.isEmpty()) {
-            return MigrationResult.NotNeeded
+            return@withLock MigrationResult.NotNeeded
         }
 
         // Never silently create a replacement key if encrypted entries already exist in DataStore.
@@ -275,13 +338,13 @@ class PreferencesRepository(
         }
 
         if (failedKeys.isNotEmpty()) {
-            return MigrationResult.Failed(
+            return@withLock MigrationResult.Failed(
                 failedKeys = failedKeys,
                 preservedPlaintextCount = candidates.size
             )
         }
 
-        return try {
+        return@withLock try {
             var appliedCount = 0
             dataStore.edit { mutablePrefs ->
                 for ((prefKey, pair) in encryptedByKey) {
@@ -299,6 +362,12 @@ class PreferencesRepository(
                 preservedPlaintextCount = candidates.size,
                 isStorageError = true
             )
+        } catch (_: RuntimeException) {
+            MigrationResult.Failed(
+                failedKeys = emptyMap(),
+                preservedPlaintextCount = candidates.size,
+                isStorageError = true
+            )
         }
     }
 
@@ -311,6 +380,18 @@ class PreferencesRepository(
                 error = null,
                 isDecodingError = false
             )
+        } catch (_: RuntimeException) {
+            return PreferenceReadState.Unavailable(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isDecodingError = false
+            )
+        }
+        if (prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return PreferenceReadState.Unavailable(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = CryptoError.RecoveryPending
+            )
         }
         return readNotifiedAlertState(prefs)
     }
@@ -321,6 +402,16 @@ class PreferencesRepository(
         } catch (_: IOException) {
             return BackgroundAlertSnapshotResult.Unavailable(
                 mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+            )
+        } catch (_: RuntimeException) {
+            return BackgroundAlertSnapshotResult.Unavailable(
+                mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
+            )
+        }
+
+        if (prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return BackgroundAlertSnapshotResult.Unavailable(
+                mapOf(SensitivePreferenceKey.BANK_SENDERS to CryptoError.RecoveryPending)
             )
         }
 
@@ -353,24 +444,67 @@ class PreferencesRepository(
         val notifiedState = readNotifiedAlertState(prefs)
 
         val unavailable = linkedMapOf<SensitivePreferenceKey, CryptoError?>()
-        listOf(sendersState, patternsState, ignoredState, thresholdsState, notifiedState).forEach { state ->
-            if (state is PreferenceReadState.Unavailable) {
-                unavailable[state.key] = state.error
+
+        val senders = when (sendersState) {
+            is PreferenceReadState.Loaded -> sendersState.value
+            is PreferenceReadState.Missing -> sendersState.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[sendersState.key] = sendersState.error
+                null
             }
         }
-        if (unavailable.isNotEmpty()) {
+        val patterns = when (patternsState) {
+            is PreferenceReadState.Loaded -> patternsState.value
+            is PreferenceReadState.Missing -> patternsState.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[patternsState.key] = patternsState.error
+                null
+            }
+        }
+        val ignoredIds = when (ignoredState) {
+            is PreferenceReadState.Loaded -> ignoredState.value
+            is PreferenceReadState.Missing -> ignoredState.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[ignoredState.key] = ignoredState.error
+                null
+            }
+        }
+        val thresholds = when (thresholdsState) {
+            is PreferenceReadState.Loaded -> thresholdsState.value
+            is PreferenceReadState.Missing -> thresholdsState.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[thresholdsState.key] = thresholdsState.error
+                null
+            }
+        }
+        val notified = when (notifiedState) {
+            is PreferenceReadState.Loaded -> notifiedState.value
+            is PreferenceReadState.Missing -> notifiedState.defaultValue
+            is PreferenceReadState.Unavailable -> {
+                unavailable[notifiedState.key] = notifiedState.error
+                null
+            }
+        }
+
+        if (unavailable.isNotEmpty() ||
+            senders == null ||
+            patterns == null ||
+            ignoredIds == null ||
+            thresholds == null ||
+            notified == null
+        ) {
             return BackgroundAlertSnapshotResult.Unavailable(unavailable)
         }
 
         return BackgroundAlertSnapshotResult.Ready(
             BackgroundAlertSnapshot(
-                bankSenders = sendersState.valueOrNull ?: emptyList(),
-                smsPatterns = patternsState.valueOrNull ?: DefaultSmsPatterns.allDefaults,
-                ignoredTransactionIds = ignoredState.valueOrNull ?: emptySet(),
+                bankSenders = senders,
+                smsPatterns = patterns,
+                ignoredTransactionIds = ignoredIds,
                 usePersianDigits = prefs[Keys.PERSIAN_DIGITS] ?: true,
                 alertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false,
-                thresholds = thresholdsState.valueOrNull ?: emptyList(),
-                notifiedState = notifiedState.valueOrNull ?: NotifiedAlertState()
+                thresholds = thresholds,
+                notifiedState = notified
             )
         )
     }
@@ -430,30 +564,43 @@ class PreferencesRepository(
     suspend fun saveNotifiedAlertState(
         monthKey: String,
         notifiedThresholds: Set<Long>
-    ): PreferenceWriteResult {
+    ): PreferenceWriteResult = mutationMutex.withLock {
         val currentPrefs = try {
             dataStore.data.first()
         } catch (_: IOException) {
-            return PreferenceWriteResult.Failure(
+            return@withLock PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isStorageError = true
+            )
+        } catch (_: RuntimeException) {
+            return@withLock PreferenceWriteResult.Failure(
                 key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
                 error = null,
                 isStorageError = true
             )
         }
 
+        if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return@withLock PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = CryptoError.RecoveryPending
+            )
+        }
+
         // Preserve undecryptable ciphertext rather than overwriting it silently.
         checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_MONTH_KEY])?.let { error ->
-            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+            return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
         }
         checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_THRESHOLDS])?.let { error ->
-            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+            return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
         }
 
         val allowCreateKey = !hasAnyEncryptedEntry(currentPrefs)
         val encMonth = when (val res = cipher.encrypt(monthKey, allowCreateKey = allowCreateKey)) {
             is EncryptResult.Success -> res.encodedValue
             is EncryptResult.Failure -> {
-                return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+                return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
             }
         }
         val encThresholds = when (
@@ -461,11 +608,11 @@ class PreferencesRepository(
         ) {
             is EncryptResult.Success -> res.encodedValue
             is EncryptResult.Failure -> {
-                return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+                return@withLock PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
             }
         }
 
-        return try {
+        return@withLock try {
             dataStore.edit { prefs ->
                 prefs[Keys.NOTIFIED_MONTH_KEY] = encMonth
                 prefs[Keys.NOTIFIED_THRESHOLDS] = encThresholds
@@ -477,30 +624,115 @@ class PreferencesRepository(
                 error = null,
                 isStorageError = true
             )
+        } catch (_: RuntimeException) {
+            PreferenceWriteResult.Failure(
+                key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                error = null,
+                isStorageError = true
+            )
         }
     }
 
     /**
-     * Controlled recovery operation triggered ONLY by an explicit user confirmation when
-     * encrypted preferences cannot be decrypted (e.g. missing/invalidated Keystore key).
+     * Safe, user-confirmed recovery for unrecoverable encrypted sensitive preferences.
      *
-     * Deletes the unavailable Keystore key alias and clears encrypted sensitive entries so
-     * fresh encrypted settings can be saved, while preserving ordinary UI settings.
+     * Operation order guarantees that the Android Keystore key is NEVER deleted before
+     * encrypted DataStore entries have been atomically cleared:
+     * 1. Require explicit [userConfirmed] == true.
+     * 2. Serialize against concurrent sensitive writes and migrations via [mutationMutex].
+     * 3. If a prior recovery already cleared DataStore and left key cleanup pending, resume
+     *    idempotently at step 6.
+     * 4. Perform a non-destructive Keystore accessibility preflight before clearing DataStore.
+     * 5. Atomically remove all sensitive DataStore keys and persist
+     *    [Keys.RECOVERY_KEY_CLEANUP_PENDING] = true while preserving ordinary UI settings.
+     * 6. Delete the Keystore key alias and clear [Keys.RECOVERY_KEY_CLEANUP_PENDING].
      */
-    suspend fun resetUnrecoverableSensitivePreferences(): KeyResetResult {
-        val resetKeyResult = cipher.resetKey()
-        if (resetKeyResult is KeyResetResult.Failure) {
-            return resetKeyResult
+    suspend fun resetUnrecoverableSensitivePreferences(
+        userConfirmed: Boolean
+    ): RecoveryResult {
+        if (!userConfirmed) {
+            return RecoveryResult.ConfirmationRequired
         }
+
+        return mutationMutex.withLock {
+            val currentPrefs = try {
+                dataStore.data.first()
+            } catch (_: IOException) {
+                return@withLock RecoveryResult.DataStoreClearFailed
+            } catch (_: RuntimeException) {
+                return@withLock RecoveryResult.UnexpectedFailure()
+            }
+
+            // If DataStore was already cleared in an earlier partial/interrupted recovery,
+            // resume directly with Keystore key cleanup without risking extra mutations.
+            if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+                return@withLock completePendingKeyCleanupLocked()
+            }
+
+            // Non-destructive preflight: do not clear DataStore if Keystore is not accessible.
+            when (val preflight = cipher.checkKeystoreAccessibleForCleanup()) {
+                is KeyResetResult.Failure -> {
+                    return@withLock RecoveryResult.KeystoreUnavailableBeforeClear(preflight.error)
+                }
+                is KeyResetResult.Success -> Unit
+            }
+
+            // Clear all encrypted sensitive keys and mark pending key cleanup atomically.
+            // If this fails, Keystore key is untouched and original encrypted values remain intact.
+            try {
+                dataStore.edit { prefs ->
+                    for (spec in sensitiveKeySpecs) {
+                        prefs.remove(spec.prefKey)
+                    }
+                    prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] = true
+                }
+            } catch (_: IOException) {
+                return@withLock RecoveryResult.DataStoreClearFailed
+            } catch (_: RuntimeException) {
+                return@withLock RecoveryResult.DataStoreClearFailed
+            }
+
+            completePendingKeyCleanupLocked()
+        }
+    }
+
+    /**
+     * Safely and idempotently retries Keystore key cleanup after a partial recovery or
+     * process interruption between DataStore clearing and Keystore key deletion.
+     */
+    suspend fun retryPendingKeyCleanup(): RecoveryResult = mutationMutex.withLock {
+        val currentPrefs = try {
+            dataStore.data.first()
+        } catch (_: IOException) {
+            return@withLock RecoveryResult.UnexpectedFailure()
+        } catch (_: RuntimeException) {
+            return@withLock RecoveryResult.UnexpectedFailure()
+        }
+
+        if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] != true) {
+            return@withLock RecoveryResult.Success
+        }
+
+        completePendingKeyCleanupLocked()
+    }
+
+    private suspend fun completePendingKeyCleanupLocked(): RecoveryResult {
+        when (val resetKeyResult = cipher.resetKey()) {
+            is KeyResetResult.Failure -> {
+                return RecoveryResult.PartialKeyCleanupFailed(resetKeyResult.error)
+            }
+            is KeyResetResult.Success -> Unit
+        }
+
         return try {
             dataStore.edit { prefs ->
-                for (spec in sensitiveKeySpecs) {
-                    prefs.remove(spec.prefKey)
-                }
+                prefs.remove(Keys.RECOVERY_KEY_CLEANUP_PENDING)
             }
-            KeyResetResult.Success
+            RecoveryResult.Success
         } catch (_: IOException) {
-            KeyResetResult.Failure(CryptoError.GeneralFailure)
+            RecoveryResult.UnexpectedFailure(CryptoError.RecoveryPending)
+        } catch (_: RuntimeException) {
+            RecoveryResult.UnexpectedFailure(CryptoError.RecoveryPending)
         }
     }
 
@@ -508,34 +740,53 @@ class PreferencesRepository(
         prefKey: Preferences.Key<String>,
         logicalKey: SensitivePreferenceKey,
         plaintext: String
-    ): PreferenceWriteResult {
+    ): PreferenceWriteResult = mutationMutex.withLock {
         val currentPrefs = try {
             dataStore.data.first()
         } catch (_: IOException) {
-            return PreferenceWriteResult.Failure(
+            return@withLock PreferenceWriteResult.Failure(
+                key = logicalKey,
+                error = null,
+                isStorageError = true
+            )
+        } catch (_: RuntimeException) {
+            return@withLock PreferenceWriteResult.Failure(
                 key = logicalKey,
                 error = null,
                 isStorageError = true
             )
         }
 
+        if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
+            return@withLock PreferenceWriteResult.Failure(
+                key = logicalKey,
+                error = CryptoError.RecoveryPending
+            )
+        }
+
         // Refuse to overwrite an existing undecryptable encrypted value so user data is never lost silently.
         checkExistingNotCorrupted(currentPrefs[prefKey])?.let { error ->
-            return PreferenceWriteResult.Failure(logicalKey, error)
+            return@withLock PreferenceWriteResult.Failure(logicalKey, error)
         }
 
         val allowCreateKey = !hasAnyEncryptedEntry(currentPrefs)
         val encrypted = when (val result = cipher.encrypt(plaintext, allowCreateKey = allowCreateKey)) {
             is EncryptResult.Success -> result.encodedValue
-            is EncryptResult.Failure -> return PreferenceWriteResult.Failure(logicalKey, result.error)
+            is EncryptResult.Failure -> return@withLock PreferenceWriteResult.Failure(logicalKey, result.error)
         }
 
-        return try {
+        return@withLock try {
             dataStore.edit { prefs ->
                 prefs[prefKey] = encrypted
             }
             PreferenceWriteResult.Success
         } catch (_: IOException) {
+            PreferenceWriteResult.Failure(
+                key = logicalKey,
+                error = null,
+                isStorageError = true
+            )
+        } catch (_: RuntimeException) {
             PreferenceWriteResult.Failure(
                 key = logicalKey,
                 error = null,
@@ -565,7 +816,11 @@ class PreferencesRepository(
         }
 
         val monthState = readRawString(rawMonthStored, SensitivePreferenceKey.NOTIFIED_ALERT_STATE)
-        if (monthState is PreferenceReadState.Unavailable) return monthState
+        val monthValue = when (monthState) {
+            is PreferenceReadState.Loaded -> monthState.value
+            is PreferenceReadState.Missing -> monthState.defaultValue
+            is PreferenceReadState.Unavailable -> return monthState
+        }
 
         val thresholdsState = readAndDecode(
             stored = rawThresholdsStored,
@@ -573,15 +828,19 @@ class PreferencesRepository(
             defaultValue = emptySet(),
             decoder = { raw -> json.decodeFromString<List<Long>>(raw).toSet() }
         )
-        if (thresholdsState is PreferenceReadState.Unavailable) return thresholdsState
+        val thresholdsValue = when (thresholdsState) {
+            is PreferenceReadState.Loaded -> thresholdsState.value
+            is PreferenceReadState.Missing -> thresholdsState.defaultValue
+            is PreferenceReadState.Unavailable -> return thresholdsState
+        }
 
         val wasLegacy = (monthState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true ||
             (thresholdsState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true
 
         return PreferenceReadState.Loaded(
             value = NotifiedAlertState(
-                monthKey = monthState.valueOrNull.orEmpty(),
-                notifiedThresholds = thresholdsState.valueOrNull ?: emptySet()
+                monthKey = monthValue,
+                notifiedThresholds = thresholdsValue
             ),
             wasLegacyPlaintext = wasLegacy
         )

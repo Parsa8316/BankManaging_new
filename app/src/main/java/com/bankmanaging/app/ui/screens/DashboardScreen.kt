@@ -84,7 +84,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.rounded.Lock
 import com.bankmanaging.app.R
-import com.bankmanaging.app.data.SensitivePreferenceKey
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.PersianDate
@@ -101,6 +100,7 @@ import com.bankmanaging.app.ui.scene3d.Vec3
 import com.bankmanaging.app.ui.theme.LocalFinancialColors
 import com.bankmanaging.app.ui.util.Formatters
 import com.bankmanaging.app.viewmodel.BankUiState
+import com.bankmanaging.app.viewmodel.FinancialDataIntegrity
 import com.bankmanaging.app.viewmodel.SensitiveStorageStatus
 
 @Composable
@@ -118,6 +118,7 @@ fun DashboardScreen(
     onOpenFilter: () -> Unit,
     onOpenSettings: () -> Unit,
     onRetryStorageRecovery: () -> Unit = {},
+    onRetryPendingKeyCleanup: () -> Unit = {},
     onAnalyzeSingleSms: (String, String) -> BankTransaction,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -154,6 +155,7 @@ fun DashboardScreen(
                     DashboardStorageErrorBanner(
                         status = uiState.storageStatus,
                         onRetry = onRetryStorageRecovery,
+                        onRetryPendingKeyCleanup = onRetryPendingKeyCleanup,
                         onOpenSettings = onOpenSettings
                     )
                 }
@@ -171,6 +173,7 @@ fun DashboardScreen(
                     totalOutcome = uiState.totalOutcome,
                     netFlow = uiState.netFlow,
                     latestBalance = uiState.latestBalance,
+                    metricsAvailable = uiState.financialMetricsAvailable,
                     persianDigits = uiState.usePersianDigits,
                     onOpen3DStudio = onOpen3DStudio
                 )
@@ -187,11 +190,15 @@ fun DashboardScreen(
             }
 
             item(key = "expense_pie_chart") {
-                ExpensePieChartCard(
-                    slices = uiState.expenseBreakdown,
-                    totalOutcome = uiState.totalOutcome,
-                    persianDigits = uiState.usePersianDigits
-                )
+                if (uiState.financialMetricsAvailable) {
+                    ExpensePieChartCard(
+                        slices = uiState.expenseBreakdown,
+                        totalOutcome = uiState.totalOutcome,
+                        persianDigits = uiState.usePersianDigits
+                    )
+                } else {
+                    MetricsUnavailableChartCard()
+                }
             }
 
             item(key = "search_bar") {
@@ -218,11 +225,16 @@ fun DashboardScreen(
                 }
             } else if (uiState.filteredTransactions.isEmpty()) {
                 item(key = "empty") {
+                    val emptyPresentation = FinancialDataIntegrity.classifyDashboardEmptyState(
+                        hasSmsPermission = uiState.hasSmsPermission,
+                        smsProcessingBlocked = uiState.smsProcessingBlocked,
+                        hasConfiguredSenders = uiState.bankSenders.isNotEmpty(),
+                        filter = uiState.filter
+                    )
                     EmptyTransactionsCard(
-                        hasSenders = uiState.bankSenders.isNotEmpty(),
-                        sendersUnavailable = SensitivePreferenceKey.BANK_SENDERS in uiState.storageStatus.unavailableKeys,
+                        presentation = emptyPresentation,
                         hasActiveFilter = uiState.filter.isActive,
-                        isCurrentMonthOnly = uiState.filter.isCurrentMonthRange,
+                        onRequestSmsPermission = onRequestSmsPermission,
                         onOpenSettings = onOpenSettings,
                         onClearFilters = onClearFilters,
                         onSelectAllMonths = onSelectAllMonths,
@@ -413,13 +425,14 @@ private fun FinancialHeroCard(
     totalOutcome: Long,
     netFlow: Long,
     latestBalance: Long?,
+    metricsAvailable: Boolean,
     persianDigits: Boolean,
     onOpen3DStudio: () -> Unit
 ) {
     val financial = LocalFinancialColors.current
     val totalFlow = (totalIncome + totalOutcome).coerceAtLeast(1L)
     val incomeRatio by animateFloatAsState(
-        targetValue = if (totalIncome + totalOutcome == 0L) 0.5f else totalIncome.toFloat() / totalFlow.toFloat(),
+        targetValue = if (!metricsAvailable || totalIncome + totalOutcome == 0L) 0.5f else totalIncome.toFloat() / totalFlow.toFloat(),
         animationSpec = spring(stiffness = Spring.StiffnessLow),
         label = "incomeRatio"
     )
@@ -523,11 +536,23 @@ private fun FinancialHeroCard(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = Formatters.formatToman(netFlow, persianDigits, showSign = true),
+                        text = if (metricsAvailable) {
+                            Formatters.formatToman(netFlow, persianDigits, showSign = true)
+                        } else {
+                            stringResource(R.string.dashboard_metrics_unavailable_value)
+                        },
                         style = MaterialTheme.typography.headlineMedium,
                         color = Color.White,
                         fontWeight = FontWeight.Bold
                     )
+                    if (!metricsAvailable) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.dashboard_metrics_unavailable_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f)
+                        )
+                    }
                 }
 
                 Column(
@@ -560,7 +585,7 @@ private fun FinancialHeroCard(
                         }
                     }
 
-                    if (latestBalance != null) {
+                    if (metricsAvailable && latestBalance != null) {
                         Surface(
                             color = Color.White.copy(alpha = 0.14f),
                             shape = RoundedCornerShape(14.dp)
@@ -594,18 +619,20 @@ private fun FinancialHeroCard(
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.18f))
             ) {
-                Box(
-                    modifier = Modifier
-                        .weight(incomeRatio.coerceIn(0.05f, 0.95f))
-                        .fillMaxSize()
-                        .background(Color(0xFF34D399))
-                )
-                Box(
-                    modifier = Modifier
-                        .weight((1f - incomeRatio).coerceIn(0.05f, 0.95f))
-                        .fillMaxSize()
-                        .background(Color(0xFFFB7185))
-                )
+                if (metricsAvailable) {
+                    Box(
+                        modifier = Modifier
+                            .weight(incomeRatio.coerceIn(0.05f, 0.95f))
+                            .fillMaxSize()
+                            .background(Color(0xFF34D399))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight((1f - incomeRatio).coerceIn(0.05f, 0.95f))
+                            .fillMaxSize()
+                            .background(Color(0xFFFB7185))
+                    )
+                }
             }
 
             Row(
@@ -614,13 +641,21 @@ private fun FinancialHeroCard(
             ) {
                 HeroStatChip(
                     label = stringResource(R.string.dashboard_total_income),
-                    amount = Formatters.formatToman(totalIncome, persianDigits),
+                    amount = if (metricsAvailable) {
+                        Formatters.formatToman(totalIncome, persianDigits)
+                    } else {
+                        stringResource(R.string.dashboard_metrics_unavailable_value)
+                    },
                     dotColor = Color(0xFF34D399),
                     modifier = Modifier.weight(1f)
                 )
                 HeroStatChip(
                     label = stringResource(R.string.dashboard_total_outcome),
-                    amount = Formatters.formatToman(totalOutcome, persianDigits),
+                    amount = if (metricsAvailable) {
+                        Formatters.formatToman(totalOutcome, persianDigits)
+                    } else {
+                        stringResource(R.string.dashboard_metrics_unavailable_value)
+                    },
                     dotColor = Color(0xFFFB7185),
                     modifier = Modifier.weight(1f)
                 )
@@ -968,12 +1003,64 @@ private fun TransactionItemCard(
 }
 
 @Composable
+private fun MetricsUnavailableChartCard() {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dashboard_metrics_unavailable_chart")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.errorContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.chart_expense_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.dashboard_metrics_unavailable_chart),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun DashboardStorageErrorBanner(
     status: SensitiveStorageStatus,
     onRetry: () -> Unit,
+    onRetryPendingKeyCleanup: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val bodyRes = when {
+        status.pendingKeyCleanup -> R.string.storage_error_partial_cleanup_body
         status.hasKeyUnavailableError -> R.string.storage_error_key_unavailable_body
         status.unavailableKeys.isNotEmpty() -> R.string.storage_error_unavailable_body
         else -> R.string.storage_error_migration_body
@@ -1015,12 +1102,17 @@ private fun DashboardStorageErrorBanner(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
-                    onClick = onRetry,
+                    onClick = if (status.canRetryPendingKeyCleanup) onRetryPendingKeyCleanup else onRetry,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("dashboard_storage_retry_button")
                 ) {
-                    Text(stringResource(R.string.storage_action_retry))
+                    Text(
+                        stringResource(
+                            if (status.canRetryPendingKeyCleanup) R.string.storage_action_complete_cleanup
+                            else R.string.storage_action_retry
+                        )
+                    )
                 }
                 Button(
                     onClick = onOpenSettings,
@@ -1037,20 +1129,26 @@ private fun DashboardStorageErrorBanner(
 
 @Composable
 private fun EmptyTransactionsCard(
-    hasSenders: Boolean,
-    sendersUnavailable: Boolean,
+    presentation: FinancialDataIntegrity.DashboardEmptyPresentation,
     hasActiveFilter: Boolean,
-    isCurrentMonthOnly: Boolean,
+    onRequestSmsPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     onClearFilters: () -> Unit,
     onSelectAllMonths: () -> Unit,
     onOpenAnalyzer: () -> Unit
 ) {
+    val isStorageUnavailable =
+        presentation == FinancialDataIntegrity.DashboardEmptyPresentation.STORAGE_UNAVAILABLE
+    val isPermissionMissing =
+        presentation == FinancialDataIntegrity.DashboardEmptyPresentation.SMS_PERMISSION_MISSING
+
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dashboard_empty_card_${presentation.name.lowercase()}")
     ) {
         Column(
             modifier = Modifier
@@ -1064,35 +1162,48 @@ private fun EmptyTransactionsCard(
                     .size(64.dp)
                     .clip(CircleShape)
                     .background(
-                        if (sendersUnavailable) MaterialTheme.colorScheme.errorContainer
+                        if (isStorageUnavailable) MaterialTheme.colorScheme.errorContainer
                         else MaterialTheme.colorScheme.primaryContainer
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (sendersUnavailable) Icons.Rounded.Lock else Icons.Rounded.AccountBalance,
+                    imageVector = when {
+                        isStorageUnavailable -> Icons.Rounded.Lock
+                        isPermissionMissing -> Icons.Rounded.Sms
+                        else -> Icons.Rounded.AccountBalance
+                    },
                     contentDescription = null,
-                    tint = if (sendersUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    tint = if (isStorageUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(32.dp)
                 )
             }
 
             Text(
-                text = if (sendersUnavailable) {
-                    stringResource(R.string.storage_error_dashboard_empty_title)
-                } else {
-                    stringResource(R.string.dashboard_empty_title)
+                text = when (presentation) {
+                    FinancialDataIntegrity.DashboardEmptyPresentation.STORAGE_UNAVAILABLE ->
+                        stringResource(R.string.storage_error_dashboard_empty_title)
+                    FinancialDataIntegrity.DashboardEmptyPresentation.SMS_PERMISSION_MISSING ->
+                        stringResource(R.string.dashboard_empty_no_permission_title)
+                    else ->
+                        stringResource(R.string.dashboard_empty_title)
                 },
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
 
             Text(
-                text = when {
-                    sendersUnavailable -> stringResource(R.string.storage_error_dashboard_empty_body)
-                    !hasSenders -> stringResource(R.string.dashboard_empty_no_senders)
-                    isCurrentMonthOnly -> "در ماه جاری تراکنشی یافت نشد. می‌توانید همه ماه‌ها را مشاهده کنید."
-                    else -> stringResource(R.string.dashboard_empty_no_matches)
+                text = when (presentation) {
+                    FinancialDataIntegrity.DashboardEmptyPresentation.STORAGE_UNAVAILABLE ->
+                        stringResource(R.string.storage_error_dashboard_empty_body)
+                    FinancialDataIntegrity.DashboardEmptyPresentation.SMS_PERMISSION_MISSING ->
+                        stringResource(R.string.dashboard_empty_no_permission_body)
+                    FinancialDataIntegrity.DashboardEmptyPresentation.NO_SENDERS_CONFIGURED ->
+                        stringResource(R.string.dashboard_empty_no_senders)
+                    FinancialDataIntegrity.DashboardEmptyPresentation.NO_TRANSACTIONS_THIS_MONTH ->
+                        "در ماه جاری تراکنشی یافت نشد. می‌توانید همه ماه‌ها را مشاهده کنید."
+                    FinancialDataIntegrity.DashboardEmptyPresentation.NO_MATCHING_TRANSACTIONS ->
+                        stringResource(R.string.dashboard_empty_no_matches)
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1101,22 +1212,38 @@ private fun EmptyTransactionsCard(
 
             Spacer(Modifier.height(4.dp))
 
-            if (!sendersUnavailable && isCurrentMonthOnly && hasSenders) {
-                FilledTonalButton(
-                    onClick = onSelectAllMonths,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("empty_show_all_months_button")
-                ) {
-                    Text(stringResource(R.string.period_all_months))
+            when (presentation) {
+                FinancialDataIntegrity.DashboardEmptyPresentation.SMS_PERMISSION_MISSING -> {
+                    Button(
+                        onClick = onRequestSmsPermission,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("empty_grant_sms_permission_button")
+                    ) {
+                        Text(stringResource(R.string.permission_sms_grant))
+                    }
                 }
-            } else if (hasActiveFilter) {
-                Button(
-                    onClick = onClearFilters,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(stringResource(R.string.dashboard_clear_filters))
+                FinancialDataIntegrity.DashboardEmptyPresentation.NO_TRANSACTIONS_THIS_MONTH -> {
+                    FilledTonalButton(
+                        onClick = onSelectAllMonths,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("empty_show_all_months_button")
+                    ) {
+                        Text(stringResource(R.string.period_all_months))
+                    }
                 }
+                FinancialDataIntegrity.DashboardEmptyPresentation.NO_MATCHING_TRANSACTIONS -> {
+                    if (hasActiveFilter) {
+                        Button(
+                            onClick = onClearFilters,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(stringResource(R.string.dashboard_clear_filters))
+                        }
+                    }
+                }
+                else -> Unit
             }
 
             Button(
@@ -1134,19 +1261,21 @@ private fun EmptyTransactionsCard(
                 Text(stringResource(R.string.dashboard_go_to_settings))
             }
 
-            OutlinedButton(
-                onClick = onOpenAnalyzer,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("empty_quick_analyzer_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Science,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.dashboard_test_parser))
+            if (!isStorageUnavailable) {
+                OutlinedButton(
+                    onClick = onOpenAnalyzer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("empty_quick_analyzer_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Science,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.dashboard_test_parser))
+                }
             }
         }
     }

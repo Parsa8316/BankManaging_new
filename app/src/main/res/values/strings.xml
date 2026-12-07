@@ -213,12 +213,24 @@
     <string name="storage_error_dashboard_empty_title">تنظیمات بانکی در دسترس نیست</string>
     <string name="storage_error_dashboard_empty_body">به دلیل عدم دسترسی به تنظیمات رمزگذاری‌شده، فهرست فرستنده‌های بانکی بارگذاری نشد. تنظیمات شما حذف نشده است؛ برای بررسی به بخش تنظیمات بروید.</string>
     <string name="storage_error_senders_locked">فهرست فرستنده‌های ذخیره‌شده در حال حاضر قابل خواندن نیست. برای جلوگیری از از دست رفتن تنظیمات قبلی، تغییر این بخش موقتاً قفل شده است.</string>
+    <string name="storage_error_patterns_locked">الگوهای پیامکی ذخیره‌شده در حال حاضر قابل خواندن نیستند. برای جلوگیری از پردازش نادرست یا جایگزینی تنظیمات، این بخش موقتاً قفل شده است.</string>
     <string name="storage_error_thresholds_locked">آستانه‌های هشدار ذخیره‌شده در حال حاضر قابل خواندن نیستند و بدون تغییر حفظ شده‌اند.</string>
+    <string name="storage_error_partial_cleanup_body">تنظیمات رمزگذاری‌شده قبلی پاک شدند، اما حذف کلید امنیتی دستگاه کامل نشد. تا تکمیل پاک‌سازی کلید، ذخیره تنظیمات جدید و پردازش مالی متوقف شده است.</string>
     <string name="storage_action_retry">تلاش مجدد</string>
+    <string name="storage_action_complete_cleanup">تکمیل پاک‌سازی کلید</string>
     <string name="storage_action_reset_locked">بازنشانی تنظیمات قفل‌شده</string>
     <string name="storage_reset_dialog_title">بازنشانی تنظیمات رمزگذاری‌شده</string>
-    <string name="storage_reset_dialog_body">اگر کلید امنیتی قبلی دستگاه دیگر در دسترس نباشد، تنظیمات رمزگذاری‌شده قبلی (فرستنده‌های بانکی، الگوهای سفارشی، تراکنش‌های نادیده‌گرفته‌شده و آستانه‌های هشدار) قابل بازیابی نیستند. با تأیید این گزینه، این موارد پاک می‌شوند تا بتوانید دوباره تنظیمات امن جدید ذخیره کنید.</string>
+    <string name="storage_reset_dialog_body">اگر کلید امنیتی قبلی دستگاه دیگر در دسترس نباشد، تنظیمات رمزگذاری‌شده قبلی (فرستنده‌های بانکی، الگوهای سفارشی، تراکنش‌های نادیده‌گرفته‌شده و آستانه‌های هشدار) قابل بازیابی نیستند. با تأیید این گزینه، ابتدا تنظیمات قفل‌شده پاک می‌شوند و سپس کلید امنیتی بازنشانی می‌گردد.</string>
     <string name="storage_reset_dialog_confirm">پاک‌سازی و شروع مجدد</string>
-    <string name="storage_reset_success">تنظیمات رمزگذاری‌شده با موفقیت بازنشانی شد. اکنون می‌توانید تنظیمات جدید خود را ثبت کنید.</string>
-    <string name="storage_reset_failed">بازنشانی کلید امنیتی با خطا مواجه شد. لطفاً بعداً دوباره تلاش کنید.</string>
+    <string name="storage_reset_success">تنظیمات رمزگذاری‌شده و کلید امنیتی با موفقیت بازنشانی شدند. اکنون می‌توانید تنظیمات جدید خود را ثبت کنید.</string>
+    <string name="storage_reset_failed">بازنشانی تنظیمات امن با خطا مواجه شد. لطفاً بعداً دوباره تلاش کنید.</string>
+    <string name="storage_reset_keystore_unavailable_before_clear">دسترسی به کلید امنیتی دستگاه پیش از پاک‌سازی امکان‌پذیر نبود. تنظیمات قبلی شما بدون تغییر حفظ شدند.</string>
+    <string name="storage_reset_datastore_failed">پاک‌سازی تنظیمات ذخیره‌شده انجام نشد. کلید امنیتی و اطلاعات قبلی بدون تغییر حفظ شدند.</string>
+    <string name="storage_reset_partial_cleanup_failed">تنظیمات قبلی پاک شدند، اما حذف کلید امنیتی دستگاه ناموفق بود. لطفاً گزینه «تکمیل پاک‌سازی کلید» را دوباره امتحان کنید.</string>
+    <string name="storage_reset_unexpected_failed">خطای غیرمنتظره‌ای هنگام بازنشانی تنظیمات امن رخ داد. لطفاً دوباره تلاش کنید.</string>
+    <string name="dashboard_metrics_unavailable_value">در دسترس نیست</string>
+    <string name="dashboard_metrics_unavailable_hint">محاسبات مالی به دلیل عدم دسترسی به تنظیمات رمزگذاری‌شده موقتاً متوقف شده است.</string>
+    <string name="dashboard_metrics_unavailable_chart">نمودار هزینه‌ها تا زمان بازیابی تنظیمات امن قابل محاسبه نیست.</string>
+    <string name="dashboard_empty_no_permission_title">دسترسی به پیامک‌ها فعال نیست</string>
+    <string name="dashboard_empty_no_permission_body">برای نمایش تراکنش‌های بانکی، ابتدا دسترسی خواندن پیامک را در کارت بالا اعطا کنید.</string>
 </resources>

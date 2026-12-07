@@ -434,7 +434,10 @@ class PreferencesRepositoryTest {
         assertTrue(repo.bankSendersState.first() is PreferenceReadState.Unavailable)
 
         // Explicit user-confirmed reset clears locked sensitive entries & resets key
-        assertEquals(KeyResetResult.Success, repo.resetUnrecoverableSensitivePreferences())
+        assertEquals(
+            RecoveryResult.Success,
+            repo.resetUnrecoverableSensitivePreferences(userConfirmed = true)
+        )
         assertEquals(PreferenceReadState.Missing(emptyList<String>()), repo.bankSendersState.first())
 
         // Ordinary UI settings are preserved
