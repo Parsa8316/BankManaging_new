@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.rounded.Lock
 import com.bankmanaging.app.R
+import com.bankmanaging.app.data.SmsParser
 import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.PersianDate
@@ -225,10 +226,16 @@ fun DashboardScreen(
                 }
             } else if (uiState.filteredTransactions.isEmpty()) {
                 item(key = "empty") {
+                    val hasEffectiveSenders = remember(uiState.bankSenders, uiState.smsPatterns) {
+                        SmsParser.buildEffectiveSenders(
+                            userSenders = uiState.bankSenders,
+                            patterns = uiState.smsPatterns
+                        ).isNotEmpty()
+                    }
                     val emptyPresentation = FinancialDataIntegrity.classifyDashboardEmptyState(
                         hasSmsPermission = uiState.hasSmsPermission,
                         smsProcessingBlocked = uiState.smsProcessingBlocked,
-                        hasConfiguredSenders = uiState.bankSenders.isNotEmpty(),
+                        hasConfiguredSenders = hasEffectiveSenders,
                         filter = uiState.filter
                     )
                     EmptyTransactionsCard(

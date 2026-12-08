@@ -38,6 +38,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +53,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -148,6 +152,19 @@ fun BankManagingApp(
             }
         } else {
             viewModel.showSnackbar(notifDeniedMessage)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.syncSmsPermissionState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -300,7 +317,7 @@ fun BankManagingApp(
                                                 onRequestSmsPermission = {
                                                     showSmsPrivacyDisclosure = true
                                                 },
-                                                onRefresh = { viewModel.refreshTransactions() },
+                                                onRefresh = { viewModel.refreshTransactions(userInitiated = true) },
                                                 onSearchChange = { viewModel.updateSearchQuery(it) },
                                                 onClearFilters = { viewModel.resetFilter() },
                                                 onSelectCurrentMonth = { viewModel.selectCurrentMonth() },

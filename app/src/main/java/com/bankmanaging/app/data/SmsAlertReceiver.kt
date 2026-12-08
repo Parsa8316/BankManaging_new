@@ -77,18 +77,15 @@ internal object BackgroundAlertProcessor {
             return AlertCommitResult.PermissionDenied
         }
 
-        val patternSenders = preliminarySnapshot.smsPatterns
-            .filter { it.isEnabled && !it.isBuiltIn }
-            .flatMap { it.senderKeywords }
-        val effectiveSenders = (preliminarySnapshot.bankSenders + patternSenders)
-            .map { SmsParser.sanitizeInput(it, SmsParser.MAX_SENDER_LENGTH).trim() }
-            .filter { SmsParser.isValidSender(it) }
-            .distinct()
+        val effectiveSenders = SmsParser.buildEffectiveSenders(
+            userSenders = preliminarySnapshot.bankSenders,
+            patterns = preliminarySnapshot.smsPatterns
+        )
         if (effectiveSenders.isEmpty()) return AlertCommitResult.NoOp
 
-        // Filter incoming SMS against the configured bank allowlist BEFORE any inbox read or parsing
+        // Filter incoming SMS against the effective bank allowlist BEFORE any inbox read or parsing
         val matchingIncoming = incomingMessages.filter { incoming ->
-            effectiveSenders.any { sender -> SmsParser.senderMatches(incoming.senderAddress, sender) }
+            SmsParser.isSenderAllowed(incoming.senderAddress, effectiveSenders)
         }
         if (matchingIncoming.isEmpty()) return AlertCommitResult.NoOp
 

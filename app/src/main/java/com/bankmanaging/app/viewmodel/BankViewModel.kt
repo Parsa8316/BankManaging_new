@@ -17,6 +17,7 @@ import com.bankmanaging.app.data.SensitivePreferenceKey
 import com.bankmanaging.app.data.SensitivePreferencesSnapshot
 import com.bankmanaging.app.data.SettingWriteResult
 import com.bankmanaging.app.data.SmsParser
+import com.bankmanaging.app.data.SmsReadResult
 import com.bankmanaging.app.data.SmsRepository
 import com.bankmanaging.app.data.SpendingAlertNotifier
 import com.bankmanaging.app.data.ThemeMode
@@ -25,8 +26,8 @@ import com.bankmanaging.app.model.DefaultSmsPatterns
 import com.bankmanaging.app.model.PersianDate
 import com.bankmanaging.app.model.SmsPattern
 import com.bankmanaging.app.model.TransactionFilter
-import com.bankmanaging.app.model.TransactionKind
 import com.bankmanaging.app.ui.util.Formatters
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -105,6 +106,7 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
     private val migrationFailedFlag = MutableStateFlow(false)
     private var lastReportedStorageIssueKey: String? = null
     private var lastLoadedSmsSourceKey: Pair<List<String>, List<SmsPattern>>? = null
+    private var refreshJob: Job? = null
 
     init {
         SpendingAlertNotifier.ensureChannel(appContext)
@@ -319,13 +321,58 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(hasSmsPermission = granted) }
         if (granted && !_uiState.value.smsProcessingBlocked) {
             refreshTransactions()
+        } else if (!granted) {
+            clearTransactionsForMissingPermission()
         }
     }
 
-    fun refreshTransactions(snapshotOverride: SensitivePreferencesSnapshot? = null) {
+    /**
+     * Re-checks READ_SMS permission when returning to the app (e.g. after granting or revoking
+     * permission in Android System Settings), automatically reloading transactions without
+     * requiring reinstall or settings reset.
+     */
+    fun syncSmsPermissionState() {
+        val grantedNow = smsRepository.hasSmsPermission()
+        val wasGranted = _uiState.value.hasSmsPermission
+        if (grantedNow != wasGranted) {
+            _uiState.update { it.copy(hasSmsPermission = grantedNow) }
+            if (grantedNow && !_uiState.value.smsProcessingBlocked) {
+                refreshTransactions()
+            } else if (!grantedNow) {
+                clearTransactionsForMissingPermission()
+            }
+        }
+    }
+
+    private fun clearTransactionsForMissingPermission() {
+        refreshJob?.cancel()
+        _uiState.update {
+            it.copy(
+                hasSmsPermission = false,
+                isLoading = false,
+                allTransactions = emptyList(),
+                filteredTransactions = emptyList(),
+                ignoredCountInFiltered = 0,
+                totalIncome = 0L,
+                totalOutcome = 0L,
+                netFlow = 0L,
+                latestBalance = null,
+                currentMonthOutcome = 0L,
+                expenseBreakdown = emptyList(),
+                availableBanks = emptyList(),
+                availableTypes = emptyList()
+            )
+        }
+    }
+
+    fun refreshTransactions(
+        snapshotOverride: SensitivePreferencesSnapshot? = null,
+        userInitiated: Boolean = false
+    ) {
         val snapshot = snapshotOverride ?: sensitiveSnapshotFlow.value
         val sourceResolution = FinancialDataIntegrity.resolveSmsSources(snapshot)
         if (sourceResolution !is FinancialDataIntegrity.SmsSourceResolution.Ready) {
+            refreshJob?.cancel()
             _uiState.update {
                 it.copy(
                     isLoading = false,
@@ -347,27 +394,50 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
         val hasPerm = smsRepository.hasSmsPermission()
         _uiState.update { it.copy(hasSmsPermission = hasPerm, isLoading = true) }
         if (!hasPerm) {
-            _uiState.update { it.copy(isLoading = false) }
+            clearTransactionsForMissingPermission()
+            if (userInitiated) {
+                showSnackbar(appContext.getString(R.string.permission_sms_required_error))
+            }
             return
         }
 
-        val expectedRevision = snapshot.configRevision
         val senders = sourceResolution.bankSenders
         val patterns = sourceResolution.smsPatterns
+        val requestedSources = senders to patterns
 
-        viewModelScope.launch {
-            val transactions = smsRepository.readBankTransactions(senders, patterns)
-            // Re-check atomic snapshot after async read; discard stale results if configuration changed
-            val currentSnapshot = sensitiveSnapshotFlow.value
-            if (currentSnapshot.configRevision != expectedRevision) {
-                return@launch
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            when (val readResult = smsRepository.readBankTransactionsResult(senders, patterns)) {
+                is SmsReadResult.PermissionDenied -> {
+                    clearTransactionsForMissingPermission()
+                    showSnackbar(appContext.getString(R.string.permission_sms_required_error))
+                }
+                is SmsReadResult.Error -> {
+                    _uiState.update { it.copy(isLoading = false) }
+                    showSnackbar(appContext.getString(R.string.sms_read_error_snackbar))
+                }
+                is SmsReadResult.Success -> {
+                    // Re-check live snapshot after async inbox read:
+                    // - If storage became blocked, discard results safely.
+                    // - If SMS sources (senders/patterns) changed mid-read, reload with the new sources.
+                    // - If only non-source state changed (e.g. legacy migration completed, alert toggle,
+                    //   or ignored IDs updated), keep the read transactions and apply the latest snapshot.
+                    val currentSnapshot = sensitiveSnapshotFlow.value
+                    val liveSources = FinancialDataIntegrity.resolveSmsSources(currentSnapshot)
+                    if (liveSources !is FinancialDataIntegrity.SmsSourceResolution.Ready) {
+                        _uiState.update { it.copy(isLoading = false) }
+                        return@launch
+                    }
+                    if ((liveSources.bankSenders to liveSources.smsPatterns) != requestedSources) {
+                        lastLoadedSmsSourceKey = liveSources.bankSenders to liveSources.smsPatterns
+                        refreshTransactions(snapshotOverride = currentSnapshot, userInitiated = false)
+                        return@launch
+                    }
+                    val latest = _uiState.value
+                    applyTransactionsAndFilter(readResult.transactions, latest.filter, currentSnapshot)
+                    evaluateSpendingAlertsIfNeeded(currentSnapshot)
+                }
             }
-            if (FinancialDataIntegrity.resolveSmsSources(currentSnapshot) !is FinancialDataIntegrity.SmsSourceResolution.Ready) {
-                return@launch
-            }
-            val latest = _uiState.value
-            applyTransactionsAndFilter(transactions, latest.filter, currentSnapshot)
-            evaluateSpendingAlertsIfNeeded(currentSnapshot)
         }
     }
 
@@ -472,125 +542,32 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val filtered = filterTransactions(all, filter)
-        val banks = all.map { it.bankName }.filter { it.isNotBlank() }.distinct().sorted()
-        val types = all.map { it.type }.filter { it.isNotBlank() }.distinct().sorted()
-
-        val canComputeTotals = FinancialDataIntegrity.canComputeFinancialTotals(snapshot)
-        val ignoredResolution = FinancialDataIntegrity.resolveIgnoredIds(snapshot)
-
-        if (!canComputeTotals || ignoredResolution !is FinancialDataIntegrity.IgnoredIdsResolution.Ready) {
-            // Do NOT substitute emptySet() or report misleading zero/unfiltered financial totals.
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    smsProcessingBlocked = false,
-                    financialMetricsAvailable = false,
-                    allTransactions = all,
-                    filteredTransactions = filtered,
-                    ignoredCountInFiltered = 0,
-                    totalIncome = 0L,
-                    totalOutcome = 0L,
-                    netFlow = 0L,
-                    latestBalance = null,
-                    currentMonthOutcome = 0L,
-                    expenseBreakdown = emptyList(),
-                    availableBanks = banks,
-                    availableTypes = types,
-                    filter = filter
-                )
-            }
-            return
-        }
-
-        val ignoredIds = ignoredResolution.ignoredIds
-        var sumIncome = 0L
-        var sumOutcome = 0L
-        var ignoredInFiltered = 0
-
-        for (tx in filtered) {
-            if (tx.id in ignoredIds) {
-                ignoredInFiltered++
-                continue
-            }
-            when (tx.kind) {
-                TransactionKind.INCOME -> sumIncome = SmsParser.safeAdd(sumIncome, tx.amountToman)
-                TransactionKind.OUTCOME -> sumOutcome = SmsParser.safeAdd(sumOutcome, tx.amountToman)
-                TransactionKind.OTHER -> Unit
-            }
-        }
-
-        val latestBalance = filtered
-            .firstOrNull { it.id !in ignoredIds && it.balanceToman != null }
-            ?.balanceToman
-
-        val (monthStart, monthEnd) = PersianDate.currentMonthRange()
-        var currentMonthOutcome = 0L
-        for (tx in all) {
-            if (tx.id in ignoredIds) continue
-            if (tx.kind != TransactionKind.OUTCOME) continue
-            if (tx.persianDate < monthStart || tx.persianDate > monthEnd) continue
-            currentMonthOutcome = SmsParser.safeAdd(currentMonthOutcome, tx.amountToman)
-        }
-
-        val expenseBreakdown = computeExpenseBreakdown(filtered, ignoredIds, sumOutcome)
+        val report = FinancialDataIntegrity.computeFinancialReport(
+            all = all,
+            filter = filter,
+            snapshot = snapshot,
+            otherCategoriesLabel = appContext.getString(R.string.chart_other_categories)
+        )
 
         _uiState.update {
             it.copy(
                 isLoading = false,
                 smsProcessingBlocked = false,
-                financialMetricsAvailable = true,
-                allTransactions = all,
-                filteredTransactions = filtered,
-                ignoredCountInFiltered = ignoredInFiltered,
-                totalIncome = sumIncome,
-                totalOutcome = sumOutcome,
-                netFlow = sumIncome - sumOutcome,
-                latestBalance = latestBalance,
-                currentMonthOutcome = currentMonthOutcome,
-                expenseBreakdown = expenseBreakdown,
-                availableBanks = banks,
-                availableTypes = types,
+                financialMetricsAvailable = report.financialMetricsAvailable,
+                allTransactions = report.allTransactions,
+                filteredTransactions = report.filteredTransactions,
+                ignoredCountInFiltered = report.ignoredCountInFiltered,
+                totalIncome = report.totalIncome,
+                totalOutcome = report.totalOutcome,
+                netFlow = report.netFlow,
+                latestBalance = report.latestBalance,
+                currentMonthOutcome = report.currentMonthOutcome,
+                expenseBreakdown = report.expenseBreakdown,
+                availableBanks = report.availableBanks,
+                availableTypes = report.availableTypes,
                 filter = filter
             )
         }
-    }
-
-    private fun computeExpenseBreakdown(
-        filtered: List<BankTransaction>,
-        ignoredIds: Set<Long>,
-        totalOutcome: Long
-    ): List<ExpenseCategorySlice> {
-        if (totalOutcome <= 0L) return emptyList()
-
-        val grouped = filtered
-            .asSequence()
-            .filter { it.id !in ignoredIds && it.kind == TransactionKind.OUTCOME && it.amountToman > 0L }
-            .groupBy { it.type.trim().ifBlank { "برداشت" } }
-            .map { (category, list) ->
-                val sum = list.sumOf { it.amountToman }
-                ExpenseCategorySlice(
-                    category = category,
-                    amountToman = sum,
-                    count = list.size,
-                    percentage = (sum.toFloat() / totalOutcome.toFloat()).coerceIn(0f, 1f)
-                )
-            }
-            .sortedByDescending { it.amountToman }
-
-        if (grouped.size <= 6) return grouped
-
-        val topFive = grouped.take(5)
-        val remainder = grouped.drop(5)
-        val otherSum = remainder.sumOf { it.amountToman }
-        val otherCount = remainder.sumOf { it.count }
-        val otherSlice = ExpenseCategorySlice(
-            category = appContext.getString(R.string.chart_other_categories),
-            amountToman = otherSum,
-            count = otherCount,
-            percentage = (otherSum.toFloat() / totalOutcome.toFloat()).coerceIn(0f, 1f)
-        )
-        return topFive + otherSlice
     }
 
     private fun evaluateSpendingAlertsIfNeeded(snapshot: SensitivePreferencesSnapshot) {
@@ -724,62 +701,6 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             is NotificationDispatchResult.Failed -> {
                 showSnackbar(appContext.getString(R.string.alerts_test_failed))
             }
-        }
-    }
-
-    private fun filterTransactions(
-        source: List<BankTransaction>,
-        filter: TransactionFilter
-    ): List<BankTransaction> {
-        val normQuery = SmsParser.normalizePersianText(filter.searchQuery).trim().lowercase()
-
-        return source.filter { tx ->
-            val kindOk = when (tx.kind) {
-                TransactionKind.INCOME -> filter.includeIncome
-                TransactionKind.OUTCOME -> filter.includeOutcome
-                TransactionKind.OTHER -> filter.includeOther
-            }
-            if (!kindOk) return@filter false
-
-            if (filter.selectedTypes.isNotEmpty() && tx.type !in filter.selectedTypes) {
-                return@filter false
-            }
-
-            if (filter.selectedBanks.isNotEmpty() && tx.bankName !in filter.selectedBanks) {
-                return@filter false
-            }
-
-            if (filter.minAmount != null && tx.amountToman < filter.minAmount) {
-                return@filter false
-            }
-            if (filter.maxAmount != null && tx.amountToman > filter.maxAmount) {
-                return@filter false
-            }
-
-            if (filter.minBalance != null) {
-                val bal = tx.balanceToman ?: return@filter false
-                if (bal < filter.minBalance) return@filter false
-            }
-            if (filter.maxBalance != null) {
-                val bal = tx.balanceToman ?: return@filter false
-                if (bal > filter.maxBalance) return@filter false
-            }
-
-            if (filter.fromDate != null && tx.persianDate < filter.fromDate) {
-                return@filter false
-            }
-            if (filter.toDate != null && tx.persianDate > filter.toDate) {
-                return@filter false
-            }
-
-            if (normQuery.isNotEmpty()) {
-                val haystack = SmsParser.normalizePersianText(
-                    "${tx.rawMessage} ${tx.type} ${tx.bankName} ${tx.senderAddress}"
-                ).lowercase()
-                if (!haystack.contains(normQuery)) return@filter false
-            }
-
-            true
         }
     }
 

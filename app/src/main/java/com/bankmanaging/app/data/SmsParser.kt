@@ -91,9 +91,64 @@ object SmsParser {
         val strippedAddress = normAddress.removePrefix("+98").removePrefix("+").removePrefix("0")
         val strippedConfig = normConfig.removePrefix("+98").removePrefix("+").removePrefix("0")
         if (strippedConfig.length < 2 || strippedAddress.length < 2) return false
+        if (strippedAddress == strippedConfig) return true
 
-        if (normAddress.contains(normConfig) || normConfig.contains(normAddress)) return true
-        return strippedAddress.contains(strippedConfig)
+        // Address contains configured sender (e.g. "+98200033301" matches "2000333",
+        // "BankMellat" matches "Mellat", "+98980017" matches "980017")
+        if (normAddress.contains(normConfig) || strippedAddress.contains(strippedConfig)) return true
+
+        // Allow reverse substring match only for meaningful alphabetic bank aliases
+        // (e.g. "Mellat" against "BankMellat"), never allowing short numeric prefixes like
+        // "2000" to match a specific bank short code like "+982000400".
+        val addressHasLetters = strippedAddress.any { it.isLetter() }
+        val configHasLetters = strippedConfig.any { it.isLetter() }
+        if (addressHasLetters && configHasLetters && strippedAddress.length >= 3) {
+            return normConfig.contains(normAddress) || strippedConfig.contains(strippedAddress)
+        }
+        return false
+    }
+
+    /**
+     * Builds the deduplicated, sanitized bank sender allowlist shared by foreground inbox
+     * scanning ([SmsRepository]) and background SMS alert processing ([BackgroundAlertProcessor]).
+     *
+     * Includes:
+     * 1. Explicit user-configured bank senders from Settings, AND
+     * 2. [SmsPattern.senderKeywords] from ALL enabled SMS patterns (both built-in and custom).
+     *
+     * Disabled patterns (built-in or custom) do not contribute sender keywords; their senders are
+     * only permitted if explicitly configured by the user or present in another enabled pattern.
+     */
+    fun buildEffectiveSenders(
+        userSenders: List<String>,
+        patterns: List<SmsPattern>
+    ): List<String> {
+        val enabledPatternSenders = patterns
+            .asSequence()
+            .filter { it.isEnabled }
+            .flatMap { it.senderKeywords.asSequence() }
+
+        val seenNormalized = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        for (raw in userSenders.asSequence() + enabledPatternSenders) {
+            val sanitized = sanitizeInput(raw, MAX_SENDER_LENGTH).trim()
+            if (!isValidSender(sanitized)) continue
+            val normKey = normalizeSender(sanitized).lowercase()
+            if (seenNormalized.add(normKey)) {
+                result.add(sanitized)
+            }
+        }
+        return result
+    }
+
+    fun isSenderAllowed(
+        address: String,
+        effectiveSenders: List<String>
+    ): Boolean {
+        if (effectiveSenders.isEmpty()) return false
+        val sanitizedAddress = sanitizeInput(address, MAX_SENDER_LENGTH).trim()
+        if (!isValidSender(sanitizedAddress)) return false
+        return effectiveSenders.any { sender -> senderMatches(sanitizedAddress, sender) }
     }
 
     fun parseMessage(

@@ -8,6 +8,13 @@ import com.bankmanaging.app.data.SensitivePreferencesSnapshot
 import com.bankmanaging.app.model.SmsPattern
 import com.bankmanaging.app.model.TransactionFilter
 
+import com.bankmanaging.app.data.SmsParser
+import com.bankmanaging.app.data.SmsReadResult
+import com.bankmanaging.app.data.SmsRepository
+import com.bankmanaging.app.model.BankTransaction
+import com.bankmanaging.app.model.PersianDate
+import com.bankmanaging.app.model.TransactionKind
+
 /**
  * Pure decision logic enforcing financial data integrity when encrypted preferences are
  * Missing, Loaded, or Unavailable. Operates on an atomic [SensitivePreferencesSnapshot]
@@ -15,6 +22,28 @@ import com.bankmanaging.app.model.TransactionFilter
  * are evaluated from the exact same DataStore emission.
  */
 object FinancialDataIntegrity {
+
+    data class FinancialReport(
+        val allTransactions: List<BankTransaction>,
+        val filteredTransactions: List<BankTransaction>,
+        val financialMetricsAvailable: Boolean,
+        val ignoredCountInFiltered: Int,
+        val totalIncome: Long,
+        val totalOutcome: Long,
+        val netFlow: Long,
+        val latestBalance: Long?,
+        val currentMonthOutcome: Long,
+        val expenseBreakdown: List<ExpenseCategorySlice>,
+        val availableBanks: List<String>,
+        val availableTypes: List<String>
+    )
+
+    sealed interface TransactionRefreshOutcome {
+        data class Loaded(val report: FinancialReport) : TransactionRefreshOutcome
+        data object BlockedByStorage : TransactionRefreshOutcome
+        data object PermissionDenied : TransactionRefreshOutcome
+        data object ReadError : TransactionRefreshOutcome
+    }
 
     sealed interface SmsSourceResolution {
         data class Ready(
@@ -250,6 +279,211 @@ object FinancialDataIntegrity {
             !hasConfiguredSenders -> DashboardEmptyPresentation.NO_SENDERS_CONFIGURED
             filter.isCurrentMonthRange -> DashboardEmptyPresentation.NO_TRANSACTIONS_THIS_MONTH
             else -> DashboardEmptyPresentation.NO_MATCHING_TRANSACTIONS
+        }
+    }
+
+    fun filterTransactions(
+        source: List<BankTransaction>,
+        filter: TransactionFilter
+    ): List<BankTransaction> {
+        val normQuery = SmsParser.normalizePersianText(filter.searchQuery).trim().lowercase()
+
+        return source.filter { tx ->
+            val kindOk = when (tx.kind) {
+                TransactionKind.INCOME -> filter.includeIncome
+                TransactionKind.OUTCOME -> filter.includeOutcome
+                TransactionKind.OTHER -> filter.includeOther
+            }
+            if (!kindOk) return@filter false
+
+            if (filter.selectedTypes.isNotEmpty() && tx.type !in filter.selectedTypes) {
+                return@filter false
+            }
+
+            if (filter.selectedBanks.isNotEmpty() && tx.bankName !in filter.selectedBanks) {
+                return@filter false
+            }
+
+            if (filter.minAmount != null && tx.amountToman < filter.minAmount) {
+                return@filter false
+            }
+            if (filter.maxAmount != null && tx.amountToman > filter.maxAmount) {
+                return@filter false
+            }
+
+            if (filter.minBalance != null) {
+                val bal = tx.balanceToman ?: return@filter false
+                if (bal < filter.minBalance) return@filter false
+            }
+            if (filter.maxBalance != null) {
+                val bal = tx.balanceToman ?: return@filter false
+                if (bal > filter.maxBalance) return@filter false
+            }
+
+            if (filter.fromDate != null && tx.persianDate < filter.fromDate) {
+                return@filter false
+            }
+            if (filter.toDate != null && tx.persianDate > filter.toDate) {
+                return@filter false
+            }
+
+            if (normQuery.isNotEmpty()) {
+                val haystack = SmsParser.normalizePersianText(
+                    "${tx.rawMessage} ${tx.type} ${tx.bankName} ${tx.senderAddress}"
+                ).lowercase()
+                if (!haystack.contains(normQuery)) return@filter false
+            }
+
+            true
+        }
+    }
+
+    fun computeFinancialReport(
+        all: List<BankTransaction>,
+        filter: TransactionFilter,
+        snapshot: SensitivePreferencesSnapshot,
+        currentMonthRange: Pair<PersianDate, PersianDate> = PersianDate.currentMonthRange(),
+        otherCategoriesLabel: String = "سایر هزینه‌ها"
+    ): FinancialReport {
+        val filtered = filterTransactions(all, filter)
+        val banks = all.map { it.bankName }.filter { it.isNotBlank() }.distinct().sorted()
+        val types = all.map { it.type }.filter { it.isNotBlank() }.distinct().sorted()
+
+        val canComputeTotals = canComputeFinancialTotals(snapshot)
+        val ignoredResolution = resolveIgnoredIds(snapshot)
+
+        if (!canComputeTotals || ignoredResolution !is IgnoredIdsResolution.Ready) {
+            return FinancialReport(
+                allTransactions = all,
+                filteredTransactions = filtered,
+                financialMetricsAvailable = false,
+                ignoredCountInFiltered = 0,
+                totalIncome = 0L,
+                totalOutcome = 0L,
+                netFlow = 0L,
+                latestBalance = null,
+                currentMonthOutcome = 0L,
+                expenseBreakdown = emptyList(),
+                availableBanks = banks,
+                availableTypes = types
+            )
+        }
+
+        val ignoredIds = ignoredResolution.ignoredIds
+        var sumIncome = 0L
+        var sumOutcome = 0L
+        var ignoredInFiltered = 0
+
+        for (tx in filtered) {
+            if (tx.id in ignoredIds) {
+                ignoredInFiltered++
+                continue
+            }
+            when (tx.kind) {
+                TransactionKind.INCOME -> sumIncome = SmsParser.safeAdd(sumIncome, tx.amountToman)
+                TransactionKind.OUTCOME -> sumOutcome = SmsParser.safeAdd(sumOutcome, tx.amountToman)
+                TransactionKind.OTHER -> Unit
+            }
+        }
+
+        val latestBalance = filtered
+            .firstOrNull { it.id !in ignoredIds && it.balanceToman != null }
+            ?.balanceToman
+
+        val (monthStart, monthEnd) = currentMonthRange
+        var currentMonthOutcome = 0L
+        for (tx in all) {
+            if (tx.id in ignoredIds) continue
+            if (tx.kind != TransactionKind.OUTCOME) continue
+            if (tx.persianDate < monthStart || tx.persianDate > monthEnd) continue
+            currentMonthOutcome = SmsParser.safeAdd(currentMonthOutcome, tx.amountToman)
+        }
+
+        val expenseBreakdown = computeExpenseBreakdown(
+            filtered = filtered,
+            ignoredIds = ignoredIds,
+            totalOutcome = sumOutcome,
+            otherCategoriesLabel = otherCategoriesLabel
+        )
+
+        return FinancialReport(
+            allTransactions = all,
+            filteredTransactions = filtered,
+            financialMetricsAvailable = true,
+            ignoredCountInFiltered = ignoredInFiltered,
+            totalIncome = sumIncome,
+            totalOutcome = sumOutcome,
+            netFlow = sumIncome - sumOutcome,
+            latestBalance = latestBalance,
+            currentMonthOutcome = currentMonthOutcome,
+            expenseBreakdown = expenseBreakdown,
+            availableBanks = banks,
+            availableTypes = types
+        )
+    }
+
+    private fun computeExpenseBreakdown(
+        filtered: List<BankTransaction>,
+        ignoredIds: Set<Long>,
+        totalOutcome: Long,
+        otherCategoriesLabel: String
+    ): List<ExpenseCategorySlice> {
+        if (totalOutcome <= 0L) return emptyList()
+
+        val grouped = filtered
+            .asSequence()
+            .filter { it.id !in ignoredIds && it.kind == TransactionKind.OUTCOME && it.amountToman > 0L }
+            .groupBy { it.type.trim().ifBlank { "برداشت" } }
+            .map { (category, list) ->
+                val sum = list.sumOf { it.amountToman }
+                ExpenseCategorySlice(
+                    category = category,
+                    amountToman = sum,
+                    count = list.size,
+                    percentage = (sum.toFloat() / totalOutcome.toFloat()).coerceIn(0f, 1f)
+                )
+            }
+            .sortedByDescending { it.amountToman }
+
+        if (grouped.size <= 6) return grouped
+
+        val topFive = grouped.take(5)
+        val remainder = grouped.drop(5)
+        val otherSum = remainder.sumOf { it.amountToman }
+        val otherCount = remainder.sumOf { it.count }
+        val otherSlice = ExpenseCategorySlice(
+            category = otherCategoriesLabel,
+            amountToman = otherSum,
+            count = otherCount,
+            percentage = (otherSum.toFloat() / totalOutcome.toFloat()).coerceIn(0f, 1f)
+        )
+        return topFive + otherSlice
+    }
+
+    suspend fun executeTransactionRefresh(
+        snapshot: SensitivePreferencesSnapshot,
+        filter: TransactionFilter,
+        smsRepository: SmsRepository,
+        currentMonthRange: Pair<PersianDate, PersianDate> = PersianDate.currentMonthRange(),
+        otherCategoriesLabel: String = "سایر هزینه‌ها"
+    ): TransactionRefreshOutcome {
+        val sources = resolveSmsSources(snapshot)
+        if (sources !is SmsSourceResolution.Ready) {
+            return TransactionRefreshOutcome.BlockedByStorage
+        }
+        return when (val read = smsRepository.readBankTransactionsResult(sources.bankSenders, sources.smsPatterns)) {
+            is SmsReadResult.PermissionDenied -> TransactionRefreshOutcome.PermissionDenied
+            is SmsReadResult.Error -> TransactionRefreshOutcome.ReadError
+            is SmsReadResult.Success -> {
+                val report = computeFinancialReport(
+                    all = read.transactions,
+                    filter = filter,
+                    snapshot = snapshot,
+                    currentMonthRange = currentMonthRange,
+                    otherCategoriesLabel = otherCategoriesLabel
+                )
+                TransactionRefreshOutcome.Loaded(report)
+            }
         }
     }
 }
