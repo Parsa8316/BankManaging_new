@@ -5,14 +5,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bankmanaging.app.R
 import com.bankmanaging.app.data.AlertCommitResult
+import com.bankmanaging.app.data.AndroidSpendingAlertDispatcher
 import com.bankmanaging.app.data.CryptoError
 import com.bankmanaging.app.data.MigrationResult
+import com.bankmanaging.app.data.NotificationDispatchResult
 import com.bankmanaging.app.data.PreferenceReadState
 import com.bankmanaging.app.data.PreferenceWriteResult
 import com.bankmanaging.app.data.PreferencesRepository
 import com.bankmanaging.app.data.RecoveryResult
 import com.bankmanaging.app.data.SensitivePreferenceKey
 import com.bankmanaging.app.data.SensitivePreferencesSnapshot
+import com.bankmanaging.app.data.SettingWriteResult
 import com.bankmanaging.app.data.SmsParser
 import com.bankmanaging.app.data.SmsRepository
 import com.bankmanaging.app.data.SpendingAlertNotifier
@@ -181,7 +184,8 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
                                 bankSenders = sourceResolution.bankSenders,
                                 smsPatterns = sourceResolution.smsPatterns,
                                 ignoredTransactionIds = displayIgnored,
-                                spendingAlertThresholds = displayThresholds
+                                spendingAlertThresholds = displayThresholds,
+                                spendingAlertsEnabled = snapshot.spendingAlertsEnabled
                             )
                         }
 
@@ -210,6 +214,7 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
                                 smsPatterns = displayPatterns,
                                 ignoredTransactionIds = displayIgnored,
                                 spendingAlertThresholds = displayThresholds,
+                                spendingAlertsEnabled = snapshot.spendingAlertsEnabled,
                                 allTransactions = emptyList(),
                                 filteredTransactions = emptyList(),
                                 ignoredCountInFiltered = 0,
@@ -228,25 +233,19 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Observe ordinary non-sensitive display & switch preferences separately
+        // Observe ordinary non-sensitive display preferences separately
         viewModelScope.launch {
             combine(
                 prefsRepository.themeMode,
-                prefsRepository.usePersianDigits,
-                prefsRepository.spendingAlertsEnabled
-            ) { themeMode, persianDigits, alertsEnabled ->
-                Triple(themeMode, persianDigits, alertsEnabled)
-            }.collect { (themeMode, persianDigits, alertsEnabled) ->
-                val wasEnabled = _uiState.value.spendingAlertsEnabled
+                prefsRepository.usePersianDigits
+            ) { themeMode, persianDigits ->
+                themeMode to persianDigits
+            }.collect { (themeMode, persianDigits) ->
                 _uiState.update { current ->
                     current.copy(
                         themeMode = themeMode,
-                        usePersianDigits = persianDigits,
-                        spendingAlertsEnabled = alertsEnabled
+                        usePersianDigits = persianDigits
                     )
-                }
-                if (alertsEnabled && !wasEnabled) {
-                    evaluateSpendingAlertsIfNeeded(sensitiveSnapshotFlow.value)
                 }
             }
         }
@@ -596,7 +595,7 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun evaluateSpendingAlertsIfNeeded(snapshot: SensitivePreferencesSnapshot) {
         val state = _uiState.value
-        if (!state.spendingAlertsEnabled || !state.financialMetricsAvailable || state.smsProcessingBlocked) {
+        if (!snapshot.spendingAlertsEnabled || !state.financialMetricsAvailable || state.smsProcessingBlocked) {
             return
         }
 
@@ -606,6 +605,7 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
         val expectedRevision = snapshot.configRevision
         val monthOutcome = state.currentMonthOutcome
+        val dispatcher = AndroidSpendingAlertDispatcher(appContext)
 
         viewModelScope.launch {
             val today = PersianDate.today()
@@ -613,18 +613,11 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
                 expectedConfigRevision = expectedRevision,
                 currentMonthOutcome = monthOutcome,
                 currentMonthKey = today.yearMonthKey(),
+                monthLabelProvider = { persianDigits -> today.formatMonthYear(persianDigits) },
                 canPostNotifications = {
                     SpendingAlertNotifier.hasNotificationPermission(appContext)
                 },
-                postNotifications = { newlyExceeded, liveSnapshot ->
-                    SpendingAlertNotifier.postThresholdNotifications(
-                        context = appContext,
-                        newlyExceededThresholds = newlyExceeded,
-                        currentMonthOutcome = monthOutcome,
-                        monthLabel = today.formatMonthYear(liveSnapshot.usePersianDigits),
-                        persianDigits = liveSnapshot.usePersianDigits
-                    )
-                }
+                dispatcher = dispatcher
             )
             if (result is AlertCommitResult.PersistenceFailed) {
                 showSaveFailureSnackbar(isPendingCleanup = result.failure.error is CryptoError.RecoveryPending)
@@ -634,11 +627,18 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSpendingAlertsEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            prefsRepository.setSpendingAlertsEnabled(enabled)
-            if (enabled) {
-                showSnackbar("هشدار سقف هزینه ماهانه فعال شد.")
-            } else {
-                showSnackbar("هشدار سقف هزینه ماهانه غیرفعال شد.")
+            when (prefsRepository.setSpendingAlertsEnabled(enabled)) {
+                is SettingWriteResult.Success -> {
+                    val msgRes = if (enabled) {
+                        R.string.alerts_enabled_success
+                    } else {
+                        R.string.alerts_disabled_success
+                    }
+                    showSnackbar(appContext.getString(msgRes))
+                }
+                is SettingWriteResult.Failure -> {
+                    showSnackbar(appContext.getString(R.string.alerts_toggle_save_failed))
+                }
             }
         }
     }
@@ -708,15 +708,22 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testSpendingAlertNotification() {
         val state = _uiState.value
-        val sent = SpendingAlertNotifier.postTestNotification(
-            context = appContext,
-            currentMonthOutcome = if (state.financialMetricsAvailable) state.currentMonthOutcome else 0L,
-            persianDigits = state.usePersianDigits
-        )
-        if (sent) {
-            showSnackbar("نوتیفیکیشن تست ارسال شد.")
-        } else {
-            showSnackbar(appContext.getString(R.string.alerts_permission_denied))
+        when (
+            SpendingAlertNotifier.postTestNotification(
+                context = appContext,
+                currentMonthOutcome = if (state.financialMetricsAvailable) state.currentMonthOutcome else 0L,
+                persianDigits = state.usePersianDigits
+            )
+        ) {
+            is NotificationDispatchResult.Submitted -> {
+                showSnackbar(appContext.getString(R.string.alerts_test_submitted))
+            }
+            is NotificationDispatchResult.PermissionDenied -> {
+                showSnackbar(appContext.getString(R.string.alerts_permission_denied))
+            }
+            is NotificationDispatchResult.Failed -> {
+                showSnackbar(appContext.getString(R.string.alerts_test_failed))
+            }
         }
     }
 
@@ -993,13 +1000,17 @@ class BankViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch {
-            prefsRepository.setThemeMode(mode)
+            if (prefsRepository.setThemeMode(mode) is SettingWriteResult.Failure) {
+                showSnackbar(appContext.getString(R.string.settings_save_failed))
+            }
         }
     }
 
     fun setUsePersianDigits(enabled: Boolean) {
         viewModelScope.launch {
-            prefsRepository.setUsePersianDigits(enabled)
+            if (prefsRepository.setUsePersianDigits(enabled) is SettingWriteResult.Failure) {
+                showSnackbar(appContext.getString(R.string.settings_save_failed))
+            }
         }
     }
 

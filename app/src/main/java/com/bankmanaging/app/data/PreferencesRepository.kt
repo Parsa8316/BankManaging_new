@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import java.io.IOException
 
@@ -78,6 +79,11 @@ sealed interface PreferenceWriteResult {
     ) : PreferenceWriteResult
 }
 
+sealed interface SettingWriteResult {
+    data object Success : SettingWriteResult
+    data class Failure(val isStorageError: Boolean = true) : SettingWriteResult
+}
+
 sealed interface MigrationResult {
     data object NotNeeded : MigrationResult
     data class Migrated(val migratedCount: Int) : MigrationResult
@@ -120,13 +126,14 @@ sealed interface RecoveryResult {
 
 data class NotifiedAlertState(
     val monthKey: String = "",
-    val notifiedThresholds: Set<Long> = emptySet()
+    val notifiedThresholds: Set<Long> = emptySet(),
+    val pendingOutbox: List<PendingAlertNotification> = emptyList()
 )
 
 /**
  * Atomic, immutable snapshot of all sensitive encrypted preference domains, the persistent
- * recovery key-cleanup marker, and the monotonic configuration revision, all derived from a
- * single Jetpack DataStore [Preferences] emission.
+ * recovery key-cleanup marker, the alert master toggle, and the monotonic configuration revision,
+ * all derived from a single Jetpack DataStore [Preferences] emission.
  */
 data class SensitivePreferencesSnapshot(
     val bankSenders: PreferenceReadState<List<String>>,
@@ -135,7 +142,8 @@ data class SensitivePreferencesSnapshot(
     val spendingAlertThresholds: PreferenceReadState<List<Long>>,
     val notifiedAlertState: PreferenceReadState<NotifiedAlertState>,
     val pendingKeyCleanup: Boolean,
-    val configRevision: Long
+    val configRevision: Long,
+    val spendingAlertsEnabled: Boolean = false
 ) {
     val unavailableKeys: Map<SensitivePreferenceKey, CryptoError?>
         get() {
@@ -173,7 +181,8 @@ data class SensitivePreferencesSnapshot(
             spendingAlertThresholds = PreferenceReadState.Missing(emptyList()),
             notifiedAlertState = PreferenceReadState.Missing(NotifiedAlertState()),
             pendingKeyCleanup = false,
-            configRevision = 0L
+            configRevision = 0L,
+            spendingAlertsEnabled = false
         )
     }
 }
@@ -195,21 +204,40 @@ sealed interface BackgroundAlertSnapshotResult {
 }
 
 sealed interface AlertCommitResult {
-    /** No thresholds needed notification and no history update was required. */
+    /** No thresholds needed notification and no pending outbox entries remained. */
     data object NoOp : AlertCommitResult
 
-    /** Alert history was durably committed and any newly exceeded alerts were dispatched. */
+    /**
+     * All due alerts were durably tracked in the encrypted outbox, submitted to Android's
+     * NotificationManager without synchronous exceptions, and finalized in encrypted history.
+     * Note: Android does not provide synchronous confirmation that the user saw the notification.
+     */
     data class Committed(
-        val newlyNotifiedThresholds: List<Long>,
+        val submittedThresholds: List<Long>,
+        val updatedState: NotifiedAlertState
+    ) : AlertCommitResult {
+        val newlyNotifiedThresholds: List<Long> get() = submittedThresholds
+    }
+
+    /**
+     * Pending alerts were persisted before dispatch, but one or more synchronous dispatch attempts
+     * failed. Failed alerts remain encrypted in [retryableFailures] and are NOT marked submitted.
+     */
+    data class DispatchIncomplete(
+        val submittedThresholds: List<Long>,
+        val retryableFailures: List<PendingAlertNotification>,
         val updatedState: NotifiedAlertState
     ) : AlertCommitResult
+
+    /** Notification permission was unavailable; no notifications were dispatched or marked submitted. */
+    data object PermissionDenied : AlertCommitResult
 
     /** Spending alerts are disabled or no thresholds exist in the live configuration. */
     data object Disabled : AlertCommitResult
 
     /**
-     * Sensitive configuration changed (via recovery or a settings edit) after the preliminary
-     * snapshot was read; alert processing aborted safely without sending stale notifications.
+     * Alert-relevant configuration changed (via recovery or a settings edit) after the preliminary
+     * snapshot was read; alert processing aborted safely without dispatching stale notifications.
      */
     data class AbortedStaleConfiguration(
         val expectedRevision: Long,
@@ -224,8 +252,14 @@ sealed interface AlertCommitResult {
         val unavailableKeys: Map<SensitivePreferenceKey, CryptoError?>
     ) : AlertCommitResult
 
-    /** Notification history persistence failed; no notification was dispatched. */
-    data class PersistenceFailed(val failure: PreferenceWriteResult.Failure) : AlertCommitResult
+    /**
+     * Encrypted notification state persistence failed (either before dispatch or during
+     * post-dispatch finalization). Pre-dispatch failures have an empty [submittedBeforeFailure].
+     */
+    data class PersistenceFailed(
+        val failure: PreferenceWriteResult.Failure,
+        val submittedBeforeFailure: List<Long> = emptyList()
+    ) : AlertCommitResult
 }
 
 /**
@@ -273,11 +307,12 @@ class PreferencesRepository(
         val SPENDING_ALERT_THRESHOLDS = stringPreferencesKey("spending_alert_thresholds_json")
         val NOTIFIED_MONTH_KEY = stringPreferencesKey("notified_alert_month_key")
         val NOTIFIED_THRESHOLDS = stringPreferencesKey("notified_alert_thresholds_json")
+        val ALERT_NOTIFICATION_OUTBOX = stringPreferencesKey("alert_notification_outbox_json")
 
         // Persistent marker set atomically during recovery until Keystore key deletion finishes
         val RECOVERY_KEY_CLEANUP_PENDING = booleanPreferencesKey("recovery_key_cleanup_pending")
 
-        // Monotonic configuration revision incremented on every sensitive config edit or recovery.
+        // Monotonic configuration revision incremented on every alert-relevant setting edit or recovery.
         // Never cleared during recovery so pre-recovery snapshots are permanently invalidated.
         val SENSITIVE_CONFIG_REVISION = longPreferencesKey("sensitive_config_revision")
 
@@ -298,7 +333,8 @@ class PreferencesRepository(
         SensitiveKeySpec(Keys.IGNORED_TX_IDS, SensitivePreferenceKey.IGNORED_TRANSACTION_IDS),
         SensitiveKeySpec(Keys.SPENDING_ALERT_THRESHOLDS, SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS),
         SensitiveKeySpec(Keys.NOTIFIED_MONTH_KEY, SensitivePreferenceKey.NOTIFIED_ALERT_STATE),
-        SensitiveKeySpec(Keys.NOTIFIED_THRESHOLDS, SensitivePreferenceKey.NOTIFIED_ALERT_STATE)
+        SensitiveKeySpec(Keys.NOTIFIED_THRESHOLDS, SensitivePreferenceKey.NOTIFIED_ALERT_STATE),
+        SensitiveKeySpec(Keys.ALERT_NOTIFICATION_OUTBOX, SensitivePreferenceKey.NOTIFIED_ALERT_STATE)
     )
 
     /**
@@ -341,9 +377,8 @@ class PreferencesRepository(
         prefs[Keys.PERSIAN_DIGITS] ?: true
     }.distinctUntilChanged()
 
-    val spendingAlertsEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
-        prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false
-    }.distinctUntilChanged()
+    val spendingAlertsEnabled: Flow<Boolean> =
+        sensitivePreferencesSnapshot.map { it.spendingAlertsEnabled }.distinctUntilChanged()
 
     /**
      * Atomically migrates any legacy plaintext sensitive values in DataStore to AES-256-GCM
@@ -376,7 +411,13 @@ class PreferencesRepository(
             if (existing.isBlank() || cipher.isEncryptedValue(existing)) continue
 
             val payloadToEncrypt = if (spec.prefKey == Keys.SMS_PATTERNS) {
-                val parsed = runCatching { json.decodeFromString<List<SmsPattern>>(existing) }.getOrNull()
+                val parsed = try {
+                    json.decodeFromString<List<SmsPattern>>(existing)
+                } catch (_: SerializationException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
                 if (parsed != null) {
                     json.encodeToString(sanitizePatternsForStorage(parsed))
                 } else {
@@ -478,10 +519,18 @@ class PreferencesRepository(
     }
 
     /**
-     * Narrowly scoped, mutex-protected critical section that revalidates live sensitive storage
-     * immediately before any spending-alert side effect, commits updated deduplication history,
-     * and dispatches notifications without allowing recovery or concurrent settings edits to
-     * interleave between validation and commit.
+     * Narrowly scoped, mutex-protected critical section implementing a reliable encrypted
+     * two-phase notification outbox:
+     *
+     * 1. Revalidates live DataStore state, [Keys.RECOVERY_KEY_CLEANUP_PENDING], all five encrypted
+     *    sensitive domains, and [Keys.SENSITIVE_CONFIG_REVISION] against [expectedConfigRevision].
+     * 2. Computes newly exceeded and previously pending/retryable thresholds from live state.
+     * 3. Phase 1: Durably persists encrypted [AlertDispatchStatus.PENDING] outbox entries BEFORE
+     *    attempting notification dispatch.
+     * 4. Phase 2: Submits notifications using deterministic IDs via injectable [dispatcher] without
+     *    silently swallowing dispatch errors.
+     * 5. Phase 3: Durably finalizes submitted thresholds in encrypted history and retains any
+     *    failed notifications as [AlertDispatchStatus.RETRYABLE_FAILURE] in the encrypted outbox.
      *
      * Preliminary SMS scanning and parsing MUST occur BEFORE invoking this method so [mutationMutex]
      * is never held during expensive inbox I/O.
@@ -490,8 +539,9 @@ class PreferencesRepository(
         expectedConfigRevision: Long,
         currentMonthOutcome: Long,
         currentMonthKey: String,
+        monthLabelProvider: (persianDigits: Boolean) -> String,
         canPostNotifications: () -> Boolean,
-        postNotifications: (newlyExceededThresholds: List<Long>, liveSnapshot: BackgroundAlertSnapshot) -> Unit
+        dispatcher: SpendingAlertNotificationDispatcher
     ): AlertCommitResult = mutationMutex.withLock {
         val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock AlertCommitResult.AbortedUnavailable(
             mapOf(SensitivePreferenceKey.BANK_SENDERS to null)
@@ -508,7 +558,7 @@ class PreferencesRepository(
             }
         }
 
-        // Fail closed if recovery or any sensitive configuration edit occurred since preliminary read
+        // Fail closed if recovery or any alert-relevant setting changed since preliminary read
         if (liveSnapshot.configRevision != expectedConfigRevision) {
             return@withLock AlertCommitResult.AbortedStaleConfiguration(
                 expectedRevision = expectedConfigRevision,
@@ -520,11 +570,6 @@ class PreferencesRepository(
             return@withLock AlertCommitResult.Disabled
         }
 
-        if (!canPostNotifications()) {
-            return@withLock AlertCommitResult.NoOp
-        }
-
-        // Deduplicate against the LIVE notifiedState inside the critical section
         val decision = SpendingAlertNotifier.computePendingAlertDecision(
             currentMonthOutcome = currentMonthOutcome,
             currentMonthKey = currentMonthKey,
@@ -533,32 +578,128 @@ class PreferencesRepository(
             notifiedState = liveSnapshot.notifiedState
         )
 
-        val updatedState = decision.updatedNotifiedState
-            ?: return@withLock AlertCommitResult.NoOp
+        if (decision.pendingToDispatch.isEmpty()) {
+            if (decision.requiresStateCleanup) {
+                when (
+                    val cleanupWrite = saveNotifiedAlertStateLocked(
+                        currentPrefs = currentPrefs,
+                        monthKey = currentMonthKey,
+                        notifiedThresholds = decision.activeSubmittedThresholds,
+                        pendingOutbox = emptyList()
+                    )
+                ) {
+                    is PreferenceWriteResult.Success -> Unit
+                    is PreferenceWriteResult.Failure -> {
+                        return@withLock AlertCommitResult.PersistenceFailed(cleanupWrite)
+                    }
+                }
+            }
+            return@withLock AlertCommitResult.NoOp
+        }
 
-        // Persist updated history BEFORE dispatching notifications using internal lock-aware helper
-        // (avoids nested non-reentrant Mutex acquisition and prevents untracked duplicate notifications).
+        if (!canPostNotifications()) {
+            return@withLock AlertCommitResult.PermissionDenied
+        }
+
+        // Phase 1: Persist PENDING outbox entries encrypted BEFORE attempting any dispatch.
+        // If this fails, zero notifications are dispatched. If the process terminates after this
+        // step, pending entries remain detectable and retryable on the next safe pass.
         when (
-            val writeResult = saveNotifiedAlertStateLocked(
+            val pendingWrite = saveNotifiedAlertStateLocked(
                 currentPrefs = currentPrefs,
-                monthKey = updatedState.monthKey,
-                notifiedThresholds = updatedState.notifiedThresholds
+                monthKey = currentMonthKey,
+                notifiedThresholds = decision.activeSubmittedThresholds,
+                pendingOutbox = decision.pendingToDispatch
             )
         ) {
             is PreferenceWriteResult.Success -> Unit
             is PreferenceWriteResult.Failure -> {
-                return@withLock AlertCommitResult.PersistenceFailed(writeResult)
+                return@withLock AlertCommitResult.PersistenceFailed(pendingWrite)
             }
         }
 
-        if (decision.newlyExceededThresholds.isNotEmpty()) {
-            postNotifications(decision.newlyExceededThresholds, liveSnapshot)
+        // Phase 2: Dispatch each pending notification with its deterministic ID while still holding
+        // mutationMutex so recovery or settings mutations cannot interleave mid-dispatch.
+        val monthLabel = monthLabelProvider(liveSnapshot.usePersianDigits)
+        val newlySubmitted = mutableListOf<Long>()
+        val remainingOutbox = mutableListOf<PendingAlertNotification>()
+
+        for (entry in decision.pendingToDispatch) {
+            val payload = SpendingAlertNotificationPayload(
+                notificationId = entry.notificationId,
+                monthKey = entry.monthKey,
+                monthLabel = monthLabel,
+                thresholdToman = entry.thresholdToman,
+                currentMonthOutcomeToman = currentMonthOutcome,
+                persianDigits = liveSnapshot.usePersianDigits
+            )
+            val dispatchResult = try {
+                dispatcher.dispatch(payload)
+            } catch (e: RuntimeException) {
+                NotificationDispatchResult.Failed(e::class.java.simpleName)
+            }
+            when (dispatchResult) {
+                is NotificationDispatchResult.Submitted -> {
+                    newlySubmitted.add(entry.thresholdToman)
+                }
+                is NotificationDispatchResult.PermissionDenied,
+                is NotificationDispatchResult.Failed -> {
+                    remainingOutbox.add(
+                        entry.copy(
+                            status = AlertDispatchStatus.RETRYABLE_FAILURE,
+                            attemptCount = entry.attemptCount + 1,
+                            lastOutcomeToman = currentMonthOutcome
+                        )
+                    )
+                }
+            }
         }
 
-        AlertCommitResult.Committed(
-            newlyNotifiedThresholds = decision.newlyExceededThresholds,
-            updatedState = updatedState
+        // Phase 3: Finalize submitted thresholds in encrypted history and retain retryable failures.
+        val prefsAfterPending = readCurrentPrefsOrNull()
+            ?: return@withLock AlertCommitResult.PersistenceFailed(
+                failure = PreferenceWriteResult.Failure(
+                    key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+                    error = null,
+                    isStorageError = true
+                ),
+                submittedBeforeFailure = newlySubmitted
+            )
+
+        val finalState = NotifiedAlertState(
+            monthKey = currentMonthKey,
+            notifiedThresholds = decision.activeSubmittedThresholds + newlySubmitted,
+            pendingOutbox = remainingOutbox
         )
+        when (
+            val finalizeWrite = saveNotifiedAlertStateLocked(
+                currentPrefs = prefsAfterPending,
+                monthKey = finalState.monthKey,
+                notifiedThresholds = finalState.notifiedThresholds,
+                pendingOutbox = finalState.pendingOutbox
+            )
+        ) {
+            is PreferenceWriteResult.Success -> Unit
+            is PreferenceWriteResult.Failure -> {
+                return@withLock AlertCommitResult.PersistenceFailed(
+                    failure = finalizeWrite,
+                    submittedBeforeFailure = newlySubmitted
+                )
+            }
+        }
+
+        if (remainingOutbox.isEmpty()) {
+            AlertCommitResult.Committed(
+                submittedThresholds = newlySubmitted,
+                updatedState = finalState
+            )
+        } else {
+            AlertCommitResult.DispatchIncomplete(
+                submittedThresholds = newlySubmitted,
+                retryableFailures = remainingOutbox,
+                updatedState = finalState
+            )
+        }
     }
 
     suspend fun saveBankSenders(senders: List<String>): PreferenceWriteResult {
@@ -578,15 +719,35 @@ class PreferencesRepository(
         )
     }
 
-    suspend fun setThemeMode(mode: ThemeMode) {
-        dataStore.edit { prefs ->
-            prefs[Keys.THEME_MODE] = mode.name
+    suspend fun setThemeMode(mode: ThemeMode): SettingWriteResult {
+        return try {
+            dataStore.edit { prefs ->
+                prefs[Keys.THEME_MODE] = mode.name
+            }
+            SettingWriteResult.Success
+        } catch (_: IOException) {
+            SettingWriteResult.Failure(isStorageError = true)
+        } catch (_: RuntimeException) {
+            SettingWriteResult.Failure(isStorageError = true)
         }
     }
 
-    suspend fun setUsePersianDigits(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[Keys.PERSIAN_DIGITS] = enabled
+    /**
+     * Digit formatting affects notification text formatted in [BackgroundAlertSnapshot], so updates
+     * serialize under [mutationMutex] and atomically advance [Keys.SENSITIVE_CONFIG_REVISION].
+     */
+    suspend fun setUsePersianDigits(enabled: Boolean): SettingWriteResult = mutationMutex.withLock {
+        try {
+            dataStore.edit { prefs ->
+                prefs[Keys.PERSIAN_DIGITS] = enabled
+                val currentRev = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+                prefs[Keys.SENSITIVE_CONFIG_REVISION] = currentRev + 1L
+            }
+            SettingWriteResult.Success
+        } catch (_: IOException) {
+            SettingWriteResult.Failure(isStorageError = true)
+        } catch (_: RuntimeException) {
+            SettingWriteResult.Failure(isStorageError = true)
         }
     }
 
@@ -598,9 +759,23 @@ class PreferencesRepository(
         )
     }
 
-    suspend fun setSpendingAlertsEnabled(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[Keys.SPENDING_ALERTS_ENABLED] = enabled
+    /**
+     * Atomically persists [Keys.SPENDING_ALERTS_ENABLED] and increments [Keys.SENSITIVE_CONFIG_REVISION]
+     * inside a single DataStore edit under the process-wide [mutationMutex], preventing races with
+     * background alert evaluation and Keystore recovery.
+     */
+    suspend fun setSpendingAlertsEnabled(enabled: Boolean): SettingWriteResult = mutationMutex.withLock {
+        try {
+            dataStore.edit { prefs ->
+                prefs[Keys.SPENDING_ALERTS_ENABLED] = enabled
+                val currentRev = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+                prefs[Keys.SENSITIVE_CONFIG_REVISION] = currentRev + 1L
+            }
+            SettingWriteResult.Success
+        } catch (_: IOException) {
+            SettingWriteResult.Failure(isStorageError = true)
+        } catch (_: RuntimeException) {
+            SettingWriteResult.Failure(isStorageError = true)
         }
     }
 
@@ -615,7 +790,8 @@ class PreferencesRepository(
 
     suspend fun saveNotifiedAlertState(
         monthKey: String,
-        notifiedThresholds: Set<Long>
+        notifiedThresholds: Set<Long>,
+        pendingOutbox: List<PendingAlertNotification> = emptyList()
     ): PreferenceWriteResult = mutationMutex.withLock {
         val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock PreferenceWriteResult.Failure(
             key = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
@@ -625,13 +801,14 @@ class PreferencesRepository(
         saveNotifiedAlertStateLocked(
             currentPrefs = currentPrefs,
             monthKey = monthKey,
-            notifiedThresholds = notifiedThresholds
+            notifiedThresholds = notifiedThresholds,
+            pendingOutbox = pendingOutbox
         )
     }
 
     /**
-     * Atomically removes [threshold] from the persisted notified alert history if present,
-     * under [mutationMutex], without overwriting unavailable/corrupted history.
+     * Atomically removes [threshold] from the persisted notified alert history and pending outbox
+     * if present, under [mutationMutex], without overwriting unavailable/corrupted history.
      */
     suspend fun removeNotifiedThresholdIfPresent(threshold: Long): PreferenceWriteResult = mutationMutex.withLock {
         val currentPrefs = readCurrentPrefsOrNull() ?: return@withLock PreferenceWriteResult.Failure(
@@ -647,13 +824,16 @@ class PreferencesRepository(
         }
         return@withLock when (val state = readNotifiedAlertState(currentPrefs)) {
             is PreferenceReadState.Loaded -> {
-                if (threshold !in state.value.notifiedThresholds) {
+                val hasSubmitted = threshold in state.value.notifiedThresholds
+                val hasPending = state.value.pendingOutbox.any { it.thresholdToman == threshold }
+                if (!hasSubmitted && !hasPending) {
                     PreferenceWriteResult.Success
                 } else {
                     saveNotifiedAlertStateLocked(
                         currentPrefs = currentPrefs,
                         monthKey = state.value.monthKey,
-                        notifiedThresholds = state.value.notifiedThresholds - threshold
+                        notifiedThresholds = state.value.notifiedThresholds - threshold,
+                        pendingOutbox = state.value.pendingOutbox.filterNot { it.thresholdToman == threshold }
                     )
                 }
             }
@@ -774,13 +954,14 @@ class PreferencesRepository(
     }
 
     /**
-     * Internal lock-aware helper for persisting notification deduplication state.
-     * MUST ONLY be invoked while [mutationMutex] is already held.
+     * Internal lock-aware helper for persisting notification deduplication history and encrypted
+     * pending/retryable outbox state. MUST ONLY be invoked while [mutationMutex] is already held.
      */
     private suspend fun saveNotifiedAlertStateLocked(
         currentPrefs: Preferences,
         monthKey: String,
-        notifiedThresholds: Set<Long>
+        notifiedThresholds: Set<Long>,
+        pendingOutbox: List<PendingAlertNotification> = emptyList()
     ): PreferenceWriteResult {
         if (currentPrefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true) {
             return PreferenceWriteResult.Failure(
@@ -794,6 +975,9 @@ class PreferencesRepository(
             return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
         }
         checkExistingNotCorrupted(currentPrefs[Keys.NOTIFIED_THRESHOLDS])?.let { error ->
+            return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
+        }
+        checkExistingNotCorrupted(currentPrefs[Keys.ALERT_NOTIFICATION_OUTBOX])?.let { error ->
             return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, error)
         }
 
@@ -812,11 +996,28 @@ class PreferencesRepository(
                 return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
             }
         }
+        val encOutbox = if (pendingOutbox.isEmpty()) {
+            null
+        } else {
+            when (
+                val res = cipher.encrypt(json.encodeToString(pendingOutbox), allowCreateKey = allowCreateKey)
+            ) {
+                is EncryptResult.Success -> res.encodedValue
+                is EncryptResult.Failure -> {
+                    return PreferenceWriteResult.Failure(SensitivePreferenceKey.NOTIFIED_ALERT_STATE, res.error)
+                }
+            }
+        }
 
         return try {
             dataStore.edit { prefs ->
                 prefs[Keys.NOTIFIED_MONTH_KEY] = encMonth
                 prefs[Keys.NOTIFIED_THRESHOLDS] = encThresholds
+                if (encOutbox == null) {
+                    prefs.remove(Keys.ALERT_NOTIFICATION_OUTBOX)
+                } else {
+                    prefs[Keys.ALERT_NOTIFICATION_OUTBOX] = encOutbox
+                }
             }
             PreferenceWriteResult.Success
         } catch (_: IOException) {
@@ -931,7 +1132,8 @@ class PreferencesRepository(
             spendingAlertThresholds = thresholdsState,
             notifiedAlertState = notifiedState,
             pendingKeyCleanup = prefs[Keys.RECOVERY_KEY_CLEANUP_PENDING] == true,
-            configRevision = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L
+            configRevision = prefs[Keys.SENSITIVE_CONFIG_REVISION] ?: 0L,
+            spendingAlertsEnabled = prefs[Keys.SPENDING_ALERTS_ENABLED] ?: false
         )
     }
 
@@ -1025,8 +1227,9 @@ class PreferencesRepository(
     private fun readNotifiedAlertState(prefs: Preferences): PreferenceReadState<NotifiedAlertState> {
         val rawMonthStored = prefs[Keys.NOTIFIED_MONTH_KEY]
         val rawThresholdsStored = prefs[Keys.NOTIFIED_THRESHOLDS]
+        val rawOutboxStored = prefs[Keys.ALERT_NOTIFICATION_OUTBOX]
 
-        if (rawMonthStored.isNullOrBlank() && rawThresholdsStored.isNullOrBlank()) {
+        if (rawMonthStored.isNullOrBlank() && rawThresholdsStored.isNullOrBlank() && rawOutboxStored.isNullOrBlank()) {
             return PreferenceReadState.Missing(NotifiedAlertState())
         }
 
@@ -1049,13 +1252,27 @@ class PreferencesRepository(
             is PreferenceReadState.Unavailable -> return thresholdsState
         }
 
+        val outboxState = readAndDecode(
+            stored = rawOutboxStored,
+            logicalKey = SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+            defaultValue = emptyList(),
+            decoder = { raw -> json.decodeFromString<List<PendingAlertNotification>>(raw) }
+        )
+        val outboxValue = when (outboxState) {
+            is PreferenceReadState.Loaded -> outboxState.value
+            is PreferenceReadState.Missing -> outboxState.defaultValue
+            is PreferenceReadState.Unavailable -> return outboxState
+        }
+
         val wasLegacy = (monthState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true ||
-            (thresholdsState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true
+            (thresholdsState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true ||
+            (outboxState as? PreferenceReadState.Loaded)?.wasLegacyPlaintext == true
 
         return PreferenceReadState.Loaded(
             value = NotifiedAlertState(
                 monthKey = monthValue,
-                notifiedThresholds = thresholdsValue
+                notifiedThresholds = thresholdsValue,
+                pendingOutbox = outboxValue
             ),
             wasLegacyPlaintext = wasLegacy
         )

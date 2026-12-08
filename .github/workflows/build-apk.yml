@@ -169,6 +169,11 @@ jobs:
             "${ALIGNED_APK}"
 
           "${BUILD_TOOLS}/apksigner" verify --verbose=false "${SIGNED_APK}"
+          CERT_SUMMARY="$("${BUILD_TOOLS}/apksigner" verify --print-certs "${SIGNED_APK}")"
+          if printf '%s' "${CERT_SUMMARY}" | grep -qi "CN=Android Debug"; then
+            echo "::error::Release APK must not be signed with the Android Debug certificate"
+            exit 1
+          fi
 
       - name: Ensure temporary signing files are removed
         if: always()

@@ -10,13 +10,17 @@ import com.bankmanaging.app.model.SmsPattern
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-data class RawSmsMessage(
-    val id: Long,
-    val address: String,
-    val body: String,
-    val timestampMillis: Long
-)
-
+/**
+ * Local-only SMS reader that strictly filters the Android SMS Inbox against the user-configured
+ * bank sender allowlist.
+ *
+ * Privacy safeguards:
+ * - Returns immediately without querying the ContentResolver if no allowlisted senders exist.
+ * - Inspects only the sender address first and never reads SMS body columns for non-matching senders.
+ * - Parses matched bank SMS directly into in-memory [BankTransaction] records without retaining
+ *   intermediate raw SMS lists or persisting raw SMS messages to disk.
+ * - Never logs SMS bodies, phone numbers, account identifiers, or amounts.
+ */
 class SmsRepository(private val context: Context) {
 
     fun hasSmsPermission(): Boolean {
@@ -43,7 +47,7 @@ class SmsRepository(private val context: Context) {
 
         if (effectiveSenders.isEmpty()) return@withContext emptyList()
 
-        val rawMessages = mutableListOf<RawSmsMessage>()
+        val transactions = mutableListOf<BankTransaction>()
         val projection = arrayOf(
             Telephony.Sms._ID,
             Telephony.Sms.ADDRESS,
@@ -69,14 +73,25 @@ class SmsRepository(private val context: Context) {
                     val address = SmsParser.sanitizeInput(rawAddress, SmsParser.MAX_SENDER_LENGTH).trim()
                     if (!SmsParser.isValidSender(address)) continue
 
-                    if (effectiveSenders.any { sender -> SmsParser.senderMatches(address, sender) }) {
-                        val id = if (idIdx >= 0) cursor.getLong(idIdx) else rawMessages.size.toLong()
-                        val rawBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
-                        val body = SmsParser.sanitizeInput(rawBody, SmsParser.MAX_SMS_LENGTH)
-                        val timestamp = if (dateIdx >= 0) cursor.getLong(dateIdx) else System.currentTimeMillis()
-                        if (body.isNotBlank()) {
-                            rawMessages.add(RawSmsMessage(id, address, body, timestamp))
-                        }
+                    // Never read the SMS body column unless the sender matches the user's bank allowlist
+                    if (!effectiveSenders.any { sender -> SmsParser.senderMatches(address, sender) }) {
+                        continue
+                    }
+
+                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else transactions.size.toLong()
+                    val rawBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                    val body = SmsParser.sanitizeInput(rawBody, SmsParser.MAX_SMS_LENGTH)
+                    val timestamp = if (dateIdx >= 0) cursor.getLong(dateIdx) else System.currentTimeMillis()
+                    if (body.isNotBlank()) {
+                        transactions.add(
+                            SmsParser.parseMessage(
+                                id = id,
+                                rawMessage = body,
+                                senderAddress = address,
+                                timestampMillis = timestamp,
+                                patterns = patterns
+                            )
+                        )
                     }
                 }
             }
@@ -87,14 +102,6 @@ class SmsRepository(private val context: Context) {
             // Malformed cursor row or content provider error; fail safely without crashing or logging.
         }
 
-        rawMessages.map { raw ->
-            SmsParser.parseMessage(
-                id = raw.id,
-                rawMessage = raw.body,
-                senderAddress = raw.address,
-                timestampMillis = raw.timestampMillis,
-                patterns = patterns
-            )
-        }
+        transactions
     }
 }

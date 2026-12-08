@@ -8,6 +8,7 @@ import com.bankmanaging.app.model.BankTransaction
 import com.bankmanaging.app.model.PersianDate
 import com.bankmanaging.app.model.SmsPattern
 import com.bankmanaging.app.model.TransactionKind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,10 +26,13 @@ internal data class IncomingSmsMessage(
  *
  * 1. Runs legacy migration and reads a preliminary [BackgroundAlertSnapshot] (with its
  *    monotonic `configRevision`) under the repository's shared mutex.
- * 2. Performs expensive inbox reading and SMS parsing completely OUTSIDE the shared mutex.
- * 3. Revalidates live configuration, commits updated deduplication history, and dispatches
- *    notifications atomically inside [PreferencesRepository.evaluateAndCommitSpendingAlerts].
- *    If recovery or any sensitive settings change occurred during step 2, step 3 fails closed
+ * 2. Filters incoming messages against the user-configured bank sender allowlist BEFORE
+ *    querying the SMS inbox or parsing message bodies.
+ * 3. Performs expensive inbox reading and SMS parsing completely OUTSIDE the shared mutex.
+ * 4. Revalidates live configuration, persists encrypted pending outbox entries, dispatches
+ *    notifications via an injectable [SpendingAlertNotificationDispatcher], and finalizes
+ *    encrypted history atomically inside [PreferencesRepository.evaluateAndCommitSpendingAlerts].
+ *    If recovery or any alert-relevant setting changed during step 3, step 4 fails closed
  *    without posting stale notifications or overwriting history.
  */
 internal object BackgroundAlertProcessor {
@@ -38,7 +42,7 @@ internal object BackgroundAlertProcessor {
         prefsRepository: PreferencesRepository,
         readInboxTransactions: suspend (senders: List<String>, patterns: List<SmsPattern>) -> List<BankTransaction>,
         canPostNotifications: () -> Boolean,
-        postNotifications: (newlyExceededThresholds: List<Long>, liveSnapshot: BackgroundAlertSnapshot, currentMonthOutcome: Long, today: PersianDate) -> Unit,
+        dispatcher: SpendingAlertNotificationDispatcher,
         todayProvider: () -> PersianDate = { PersianDate.today() },
         monthRangeProvider: () -> Pair<PersianDate, PersianDate> = { PersianDate.currentMonthRange() }
     ): AlertCommitResult {
@@ -70,7 +74,7 @@ internal object BackgroundAlertProcessor {
             return AlertCommitResult.Disabled
         }
         if (!canPostNotifications()) {
-            return AlertCommitResult.NoOp
+            return AlertCommitResult.PermissionDenied
         }
 
         val patternSenders = preliminarySnapshot.smsPatterns
@@ -82,6 +86,7 @@ internal object BackgroundAlertProcessor {
             .distinct()
         if (effectiveSenders.isEmpty()) return AlertCommitResult.NoOp
 
+        // Filter incoming SMS against the configured bank allowlist BEFORE any inbox read or parsing
         val matchingIncoming = incomingMessages.filter { incoming ->
             effectiveSenders.any { sender -> SmsParser.senderMatches(incoming.senderAddress, sender) }
         }
@@ -125,15 +130,14 @@ internal object BackgroundAlertProcessor {
             currentMonthOutcome = SmsParser.safeAdd(currentMonthOutcome, tx.amountToman)
         }
 
-        // Revalidate configuration, persist history, and dispatch notifications atomically
+        // Revalidate configuration, persist pending outbox, dispatch, and finalize atomically
         return prefsRepository.evaluateAndCommitSpendingAlerts(
             expectedConfigRevision = preliminarySnapshot.configRevision,
             currentMonthOutcome = currentMonthOutcome,
             currentMonthKey = today.yearMonthKey(),
+            monthLabelProvider = { persianDigits -> today.formatMonthYear(persianDigits) },
             canPostNotifications = canPostNotifications,
-            postNotifications = { newlyExceeded, liveSnapshot ->
-                postNotifications(newlyExceeded, liveSnapshot, currentMonthOutcome, today)
-            }
+            dispatcher = dispatcher
         )
     }
 }
@@ -189,29 +193,24 @@ class SmsAlertReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                runCatching {
-                    val prefsRepository = PreferencesRepository(appContext)
-                    val smsRepository = SmsRepository(appContext)
-                    BackgroundAlertProcessor.processIncomingMessages(
-                        incomingMessages = incomingList,
-                        prefsRepository = prefsRepository,
-                        readInboxTransactions = { senders, patterns ->
-                            smsRepository.readBankTransactions(senders = senders, patterns = patterns)
-                        },
-                        canPostNotifications = {
-                            SpendingAlertNotifier.hasNotificationPermission(appContext)
-                        },
-                        postNotifications = { newlyExceeded, liveSnapshot, currentMonthOutcome, today ->
-                            SpendingAlertNotifier.postThresholdNotifications(
-                                context = appContext,
-                                newlyExceededThresholds = newlyExceeded,
-                                currentMonthOutcome = currentMonthOutcome,
-                                monthLabel = today.formatMonthYear(liveSnapshot.usePersianDigits),
-                                persianDigits = liveSnapshot.usePersianDigits
-                            )
-                        }
-                    )
-                }
+                val prefsRepository = PreferencesRepository(appContext)
+                val smsRepository = SmsRepository(appContext)
+                val dispatcher = AndroidSpendingAlertDispatcher(appContext)
+                BackgroundAlertProcessor.processIncomingMessages(
+                    incomingMessages = incomingList,
+                    prefsRepository = prefsRepository,
+                    readInboxTransactions = { senders, patterns ->
+                        smsRepository.readBankTransactions(senders = senders, patterns = patterns)
+                    },
+                    canPostNotifications = {
+                        SpendingAlertNotifier.hasNotificationPermission(appContext)
+                    },
+                    dispatcher = dispatcher
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: RuntimeException) {
+                // Fail safely in background receiver without logging SMS or financial details.
             } finally {
                 pendingResult.finish()
             }

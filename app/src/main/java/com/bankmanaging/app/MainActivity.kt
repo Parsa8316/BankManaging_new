@@ -61,6 +61,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.bankmanaging.app.data.SpendingAlertNotifier
+import com.bankmanaging.app.ui.components.SmsPrivacyDisclosureDialog
 import com.bankmanaging.app.ui.scene3d.Scene3DStudioScreen
 import com.bankmanaging.app.ui.screens.DashboardScreen
 import com.bankmanaging.app.ui.screens.FilterScreen
@@ -118,15 +119,20 @@ fun BankManagingApp(
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val notifDeniedMessage = stringResource(R.string.alerts_permission_denied)
+    val smsDeniedMessage = stringResource(R.string.permission_sms_denied_snackbar)
 
     val pagerState = rememberPagerState(initialPage = PAGE_DASHBOARD, pageCount = { 3 })
     var pendingNotificationAction by remember { mutableStateOf<PendingNotificationAction?>(null) }
+    var showSmsPrivacyDisclosure by remember { mutableStateOf(false) }
 
     val smsPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         val readGranted = grants[Manifest.permission.READ_SMS] == true
         viewModel.onPermissionResult(readGranted)
+        if (!readGranted) {
+            viewModel.showSnackbar(smsDeniedMessage)
+        }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -292,12 +298,7 @@ fun BankManagingApp(
                                             DashboardScreen(
                                                 uiState = uiState,
                                                 onRequestSmsPermission = {
-                                                    smsPermissionsLauncher.launch(
-                                                        arrayOf(
-                                                            Manifest.permission.READ_SMS,
-                                                            Manifest.permission.RECEIVE_SMS
-                                                        )
-                                                    )
+                                                    showSmsPrivacyDisclosure = true
                                                 },
                                                 onRefresh = { viewModel.refreshTransactions() },
                                                 onSearchChange = { viewModel.updateSearchQuery(it) },
@@ -404,6 +405,23 @@ fun BankManagingApp(
                                 )
                             }
                         }
+                    }
+
+                    if (showSmsPrivacyDisclosure) {
+                        SmsPrivacyDisclosureDialog(
+                            onConfirmProceed = {
+                                showSmsPrivacyDisclosure = false
+                                smsPermissionsLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_SMS,
+                                        Manifest.permission.RECEIVE_SMS
+                                    )
+                                )
+                            },
+                            onDecline = {
+                                showSmsPrivacyDisclosure = false
+                            }
+                        )
                     }
                 }
             }

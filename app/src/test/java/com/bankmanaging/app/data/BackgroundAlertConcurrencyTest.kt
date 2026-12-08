@@ -11,7 +11,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -171,6 +170,13 @@ class BackgroundAlertConcurrencyTest {
         )
     }
 
+    private fun recordingDispatcher(target: MutableList<Long>): SpendingAlertNotificationDispatcher {
+        return SpendingAlertNotificationDispatcher { payload ->
+            target.add(payload.thresholdToman)
+            NotificationDispatchResult.Submitted
+        }
+    }
+
     @Test
     fun recoveryCompletesDuringPreliminarySmsParsing_staleSnapshotCannotIssueNotificationOrOverwriteHistory() = runTest {
         val rawDs = createRawDataStore("toctou_recovery_completes")
@@ -179,7 +185,7 @@ class BackgroundAlertConcurrencyTest {
         val foregroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
         val backgroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
 
-        foregroundRepo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, foregroundRepo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveSpendingAlertThresholds(listOf(5_000_000L)))
 
@@ -197,23 +203,18 @@ class BackgroundAlertConcurrencyTest {
                     listOf(sampleExpenseTx(1L, 6_000_000L))
                 },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ ->
-                    postedThresholds.addAll(newlyExceeded)
-                },
+                dispatcher = recordingDispatcher(postedThresholds),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
         }
 
-        // Wait until background receiver has read the preliminary snapshot and started SMS parsing
         enteredParsing.await()
 
-        // User initiates and completes sensitive storage recovery (and even configures a brand-new threshold)
         assertEquals(RecoveryResult.Success, foregroundRepo.resetUnrecoverableSensitivePreferences(userConfirmed = true))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveBankSenders(listOf("Mellat")))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveSpendingAlertThresholds(listOf(1_000_000L)))
 
-        // Allow preliminary SMS parsing to finish and attempt final alert commit
         resumeParsing.complete(Unit)
         val result = alertJob.await()
 
@@ -233,7 +234,7 @@ class BackgroundAlertConcurrencyTest {
         val foregroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
         val backgroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
 
-        foregroundRepo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, foregroundRepo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveSpendingAlertThresholds(listOf(5_000_000L)))
 
@@ -251,9 +252,7 @@ class BackgroundAlertConcurrencyTest {
                     listOf(sampleExpenseTx(1L, 7_000_000L))
                 },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ ->
-                    postedThresholds.addAll(newlyExceeded)
-                },
+                dispatcher = recordingDispatcher(postedThresholds),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
@@ -281,7 +280,7 @@ class BackgroundAlertConcurrencyTest {
         val foregroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
         val backgroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
 
-        foregroundRepo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, foregroundRepo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveSpendingAlertThresholds(listOf(5_000_000L)))
 
@@ -299,16 +298,13 @@ class BackgroundAlertConcurrencyTest {
                     listOf(sampleExpenseTx(101L, 8_000_000L))
                 },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ ->
-                    postedThresholds.addAll(newlyExceeded)
-                },
+                dispatcher = recordingDispatcher(postedThresholds),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
         }
 
         enteredParsing.await()
-        // Foreground user ignores transaction 101L while background scan is running
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveIgnoredTransactionIds(setOf(101L)))
 
         resumeParsing.complete(Unit)
@@ -329,15 +325,16 @@ class BackgroundAlertConcurrencyTest {
             PreferencesRepository.Keys.SMS_PATTERNS to SensitivePreferenceKey.SMS_PATTERNS,
             PreferencesRepository.Keys.IGNORED_TX_IDS to SensitivePreferenceKey.IGNORED_TRANSACTION_IDS,
             PreferencesRepository.Keys.SPENDING_ALERT_THRESHOLDS to SensitivePreferenceKey.SPENDING_ALERT_THRESHOLDS,
-            PreferencesRepository.Keys.NOTIFIED_MONTH_KEY to SensitivePreferenceKey.NOTIFIED_ALERT_STATE
+            PreferencesRepository.Keys.NOTIFIED_MONTH_KEY to SensitivePreferenceKey.NOTIFIED_ALERT_STATE,
+            PreferencesRepository.Keys.ALERT_NOTIFICATION_OUTBOX to SensitivePreferenceKey.NOTIFIED_ALERT_STATE
         )
 
         for ((prefKey, logicalKey) in keysToCorrupt) {
-            val rawDs = createRawDataStore("unavail_${logicalKey.name.lowercase()}")
+            val rawDs = createRawDataStore("unavail_${prefKey.name}")
             val cipher = ControllableCipher()
             val repo = PreferencesRepository(rawDs, cipher, Mutex())
 
-            repo.setSpendingAlertsEnabled(true)
+            assertEquals(SettingWriteResult.Success, repo.setSpendingAlertsEnabled(true))
             assertEquals(PreferenceWriteResult.Success, repo.saveBankSenders(listOf("BluBank")))
             assertEquals(PreferenceWriteResult.Success, repo.saveSmsPatterns(DefaultSmsPatterns.allDefaults))
             assertEquals(PreferenceWriteResult.Success, repo.saveIgnoredTransactionIds(setOf(99L)))
@@ -356,12 +353,12 @@ class BackgroundAlertConcurrencyTest {
                 prefsRepository = repo,
                 readInboxTransactions = { _, _ -> listOf(sampleExpenseTx(1L, 9_000_000L)) },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ -> posted.addAll(newlyExceeded) },
+                dispatcher = recordingDispatcher(posted),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
 
-            assertTrue("Expected AbortedUnavailable for $logicalKey, got $result", result is AlertCommitResult.AbortedUnavailable)
+            assertTrue("Expected AbortedUnavailable for ${prefKey.name}, got $result", result is AlertCommitResult.AbortedUnavailable)
             assertEquals(
                 CryptoError.MalformedCiphertext,
                 (result as AlertCommitResult.AbortedUnavailable).unavailableKeys[logicalKey]
@@ -376,7 +373,7 @@ class BackgroundAlertConcurrencyTest {
         val cipher = ControllableCipher()
         val repo = PreferencesRepository(rawDs, cipher, Mutex())
 
-        repo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, repo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, repo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, repo.saveIgnoredTransactionIds(setOf(2L)))
         assertEquals(
@@ -396,14 +393,14 @@ class BackgroundAlertConcurrencyTest {
                 )
             },
             canPostNotifications = { true },
-            postNotifications = { newlyExceeded, _, _, _ -> posted.addAll(newlyExceeded) },
+            dispatcher = recordingDispatcher(posted),
             todayProvider = { fixedToday },
             monthRangeProvider = { fixedMonthRange }
         )
 
         assertTrue(result is AlertCommitResult.Committed)
         val committed = result as AlertCommitResult.Committed
-        assertEquals(listOf(5_000_000L), committed.newlyNotifiedThresholds)
+        assertEquals(listOf(5_000_000L), committed.submittedThresholds)
         assertEquals(listOf(5_000_000L), posted)
         assertEquals(
             PreferenceReadState.Loaded(
@@ -422,18 +419,16 @@ class BackgroundAlertConcurrencyTest {
         val repoA = PreferencesRepository(rawDs, cipher, sharedMutex)
         val repoB = PreferencesRepository(rawDs, cipher, sharedMutex)
 
-        repoA.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, repoA.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, repoA.saveBankSenders(listOf("BluBank")))
         assertEquals(
             PreferenceWriteResult.Success,
             repoA.saveSpendingAlertThresholds(listOf(5_000_000L, 10_000_000L))
         )
 
-        // Barrier ensuring BOTH broadcasts read the same preliminary snapshot before either commits
         val bothParsed = CompletableDeferred<Unit>()
         val parsedA = CompletableDeferred<Unit>()
         val parsedB = CompletableDeferred<Unit>()
-
         val postedNotifications = mutableListOf<Long>()
 
         val jobA = async {
@@ -446,9 +441,7 @@ class BackgroundAlertConcurrencyTest {
                     listOf(sampleExpenseTx(1L, 6_000_000L)) // 7M -> crosses 5M only
                 },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ ->
-                    postedNotifications.addAll(newlyExceeded)
-                },
+                dispatcher = recordingDispatcher(postedNotifications),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
@@ -464,9 +457,7 @@ class BackgroundAlertConcurrencyTest {
                     listOf(sampleExpenseTx(1L, 6_000_000L)) // 8M -> also crosses 5M only
                 },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ ->
-                    postedNotifications.addAll(newlyExceeded)
-                },
+                dispatcher = recordingDispatcher(postedNotifications),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
@@ -482,16 +473,15 @@ class BackgroundAlertConcurrencyTest {
         val results = listOf(resA, resB)
         assertEquals(1, results.count { it is AlertCommitResult.Committed })
         assertEquals(1, results.count { it is AlertCommitResult.NoOp })
-        // 5M must be posted EXACTLY ONCE across concurrent broadcasts
         assertEquals(listOf(5_000_000L), postedNotifications)
 
-        // Now a subsequent broadcast crosses 10M -> must preserve 5M in history and post ONLY 10M
+        // Subsequent broadcast crosses 10M -> preserves 5M in history and dispatches ONLY 10M
         val resC = BackgroundAlertProcessor.processIncomingMessages(
             incomingMessages = incomingBluSms(body = "بلوبانک\nبرداشت پول\n50,000,000 ریال"),
             prefsRepository = repoB,
             readInboxTransactions = { _, _ -> listOf(sampleExpenseTx(1L, 7_000_000L)) }, // 12M
             canPostNotifications = { true },
-            postNotifications = { newlyExceeded, _, _, _ -> postedNotifications.addAll(newlyExceeded) },
+            dispatcher = recordingDispatcher(postedNotifications),
             todayProvider = { fixedToday },
             monthRangeProvider = { fixedMonthRange }
         )
@@ -507,7 +497,7 @@ class BackgroundAlertConcurrencyTest {
     }
 
     @Test
-    fun recoveryCannotInterleaveBetweenAlertValidationCommitAndNotificationDispatch() = runTest {
+    fun recoveryCannotInterleaveBetweenAlertValidationPendingPersistDispatchAndFinalization() = runTest {
         val events = mutableListOf<String>()
         val rawDs = createRawDataStore("alert_recovery_no_interleave")
         val ds = ControllableDataStore(rawDs, events)
@@ -516,21 +506,21 @@ class BackgroundAlertConcurrencyTest {
         val foregroundRepo = PreferencesRepository(ds, cipher, sharedMutex)
         val backgroundRepo = PreferencesRepository(ds, cipher, sharedMutex)
 
-        foregroundRepo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, foregroundRepo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveSpendingAlertThresholds(listOf(5_000_000L)))
 
         val snap = (backgroundRepo.getBackgroundAlertSnapshot() as BackgroundAlertSnapshotResult.Ready).snapshot
         events.clear()
 
-        val enteredAlertCommitEdit = CompletableDeferred<Unit>()
-        val allowAlertCommitToFinish = CompletableDeferred<Unit>()
-        val alertCommitCallIdx = ds.updateCalls + 1
+        val enteredPhase1Persist = CompletableDeferred<Unit>()
+        val allowPhase1ToFinish = CompletableDeferred<Unit>()
+        val phase1CallIdx = ds.updateCalls + 1
 
         ds.beforeUpdateHook = { callIdx ->
-            if (callIdx == alertCommitCallIdx) {
-                enteredAlertCommitEdit.complete(Unit)
-                allowAlertCommitToFinish.await()
+            if (callIdx == phase1CallIdx) {
+                enteredPhase1Persist.complete(Unit)
+                allowPhase1ToFinish.await()
             }
         }
 
@@ -539,35 +529,37 @@ class BackgroundAlertConcurrencyTest {
                 expectedConfigRevision = snap.configRevision,
                 currentMonthOutcome = 7_000_000L,
                 currentMonthKey = "1404-08",
+                monthLabelProvider = { "آبان ۱۴۰۴" },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _ ->
-                    events.add("notify_${newlyExceeded.joinToString(",")}")
+                dispatcher = SpendingAlertNotificationDispatcher { payload ->
+                    events.add("notify_${payload.thresholdToman}")
+                    NotificationDispatchResult.Submitted
                 }
             )
         }
 
-        enteredAlertCommitEdit.await()
+        enteredPhase1Persist.await()
 
-        // Launch recovery while alert commit is mid-transaction inside the shared mutex
         val recoveryJob = async {
             foregroundRepo.resetUnrecoverableSensitivePreferences(userConfirmed = true)
         }
         assertFalse(recoveryJob.isCompleted)
         assertEquals(0, cipher.resetKeyCalls)
 
-        // Release alert commit -> MUST persist AND post notification BEFORE recovery preflight even begins
-        allowAlertCommitToFinish.complete(Unit)
+        // Release Phase 1 -> Phase 1 persist, dispatch, AND Phase 3 finalization MUST all finish before recovery starts
+        allowPhase1ToFinish.complete(Unit)
         assertTrue(alertCommitJob.await() is AlertCommitResult.Committed)
         assertEquals(RecoveryResult.Success, recoveryJob.await())
 
         assertEquals(
             listOf(
-                "ds_update_ok",
-                "notify_5000000",
-                "keystore_preflight",
-                "ds_update_ok",
-                "keystore_reset_ok",
-                "ds_update_ok"
+                "ds_update_ok",        // Phase 1: pending outbox persisted
+                "notify_5000000",      // Phase 2: notification submitted
+                "ds_update_ok",        // Phase 3: history finalized & outbox cleared
+                "keystore_preflight",  // Recovery starts only after mutex released
+                "ds_update_ok",        // Recovery clears DataStore + sets pending flag
+                "keystore_reset_ok",   // Recovery deletes Keystore key
+                "ds_update_ok"         // Recovery clears pending flag
             ),
             events
         )
@@ -580,34 +572,37 @@ class BackgroundAlertConcurrencyTest {
         val cipher = ControllableCipher()
         val repo = PreferencesRepository(ds, cipher, Mutex())
 
-        repo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, repo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, repo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, repo.saveSpendingAlertThresholds(listOf(5_000_000L)))
 
         val snap = (repo.getBackgroundAlertSnapshot() as BackgroundAlertSnapshotResult.Ready).snapshot
 
-        // Case 1: DataStore IOException during history commit
+        // Case 1: DataStore IOException during Phase 1 pending-outbox write
         ds.failNextUpdateWithIoException = true
         val posted = mutableListOf<Long>()
         val ioFailResult = repo.evaluateAndCommitSpendingAlerts(
             expectedConfigRevision = snap.configRevision,
             currentMonthOutcome = 8_000_000L,
             currentMonthKey = "1404-08",
+            monthLabelProvider = { "آبان ۱۴۰۴" },
             canPostNotifications = { true },
-            postNotifications = { newlyExceeded, _ -> posted.addAll(newlyExceeded) }
+            dispatcher = recordingDispatcher(posted)
         )
         assertTrue(ioFailResult is AlertCommitResult.PersistenceFailed)
         assertTrue((ioFailResult as AlertCommitResult.PersistenceFailed).failure.isStorageError)
+        assertTrue(ioFailResult.submittedBeforeFailure.isEmpty())
         assertTrue(posted.isEmpty())
 
-        // Case 2: Encryption failure during history commit
+        // Case 2: Encryption failure during Phase 1 pending-outbox write
         cipher.failEncryptWith = CryptoError.GeneralFailure
         val encFailResult = repo.evaluateAndCommitSpendingAlerts(
             expectedConfigRevision = snap.configRevision,
             currentMonthOutcome = 8_000_000L,
             currentMonthKey = "1404-08",
+            monthLabelProvider = { "آبان ۱۴۰۴" },
             canPostNotifications = { true },
-            postNotifications = { newlyExceeded, _ -> posted.addAll(newlyExceeded) }
+            dispatcher = recordingDispatcher(posted)
         )
         assertTrue(encFailResult is AlertCommitResult.PersistenceFailed)
         assertEquals(
@@ -619,14 +614,14 @@ class BackgroundAlertConcurrencyTest {
     }
 
     @Test
-    fun disablingAlertsDuringPreliminaryParsing_abortsWithoutNotification() = runTest {
+    fun disablingAlertsDuringPreliminaryParsing_invalidatesRevisionAndAbortsWithoutNotification() = runTest {
         val rawDs = createRawDataStore("alert_disabled_mid_flight")
         val cipher = ControllableCipher()
         val sharedMutex = Mutex()
         val foregroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
         val backgroundRepo = PreferencesRepository(rawDs, cipher, sharedMutex)
 
-        foregroundRepo.setSpendingAlertsEnabled(true)
+        assertEquals(SettingWriteResult.Success, foregroundRepo.setSpendingAlertsEnabled(true))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveBankSenders(listOf("BluBank")))
         assertEquals(PreferenceWriteResult.Success, foregroundRepo.saveSpendingAlertThresholds(listOf(5_000_000L)))
 
@@ -644,17 +639,18 @@ class BackgroundAlertConcurrencyTest {
                     listOf(sampleExpenseTx(1L, 8_000_000L))
                 },
                 canPostNotifications = { true },
-                postNotifications = { newlyExceeded, _, _, _ -> posted.addAll(newlyExceeded) },
+                dispatcher = recordingDispatcher(posted),
                 todayProvider = { fixedToday },
                 monthRangeProvider = { fixedMonthRange }
             )
         }
 
         enteredParsing.await()
-        foregroundRepo.setSpendingAlertsEnabled(false)
+        assertEquals(SettingWriteResult.Success, foregroundRepo.setSpendingAlertsEnabled(false))
         resumeParsing.complete(Unit)
 
-        assertEquals(AlertCommitResult.Disabled, alertJob.await())
+        val result = alertJob.await()
+        assertTrue("Expected AbortedStaleConfiguration, got $result", result is AlertCommitResult.AbortedStaleConfiguration)
         assertTrue(posted.isEmpty())
     }
 }

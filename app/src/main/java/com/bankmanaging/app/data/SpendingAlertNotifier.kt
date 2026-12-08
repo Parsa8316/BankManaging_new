@@ -16,17 +16,104 @@ import androidx.core.content.ContextCompat
 import com.bankmanaging.app.MainActivity
 import com.bankmanaging.app.R
 import com.bankmanaging.app.ui.util.Formatters
+import kotlinx.serialization.Serializable
+import java.security.MessageDigest
+
+/**
+ * Explicit lifecycle states for spending-alert notification dispatch.
+ *
+ * Android's [NotificationManagerCompat.notify] returns [Unit] and does not confirm that a user
+ * viewed or even saw the notification; therefore [SUBMITTED] strictly represents that the
+ * notification request was accepted by Android's NotificationManager without a synchronous error.
+ */
+@Serializable
+enum class AlertDispatchStatus {
+    /** Persisted in encrypted storage before dispatch; awaiting submission to NotificationManager. */
+    PENDING,
+
+    /** Synchronous dispatch failed or lacked permission; kept encrypted so a later safe pass can retry. */
+    RETRYABLE_FAILURE,
+
+    /** Notification request was submitted to Android NotificationManager without a synchronous exception. */
+    SUBMITTED
+}
+
+@Serializable
+data class PendingAlertNotification(
+    val monthKey: String,
+    val thresholdToman: Long,
+    val notificationId: Int,
+    val status: AlertDispatchStatus = AlertDispatchStatus.PENDING,
+    val attemptCount: Int = 0,
+    val lastOutcomeToman: Long = 0L
+)
+
+data class SpendingAlertNotificationPayload(
+    val notificationId: Int,
+    val monthKey: String,
+    val monthLabel: String,
+    val thresholdToman: Long,
+    val currentMonthOutcomeToman: Long,
+    val persianDigits: Boolean
+)
+
+sealed interface NotificationDispatchResult {
+    /**
+     * [NotificationManagerCompat.notify] returned without throwing a synchronous exception.
+     * Does not guarantee user visibility or interaction.
+     */
+    data object Submitted : NotificationDispatchResult
+
+    /** Notification permission was missing at dispatch time. */
+    data object PermissionDenied : NotificationDispatchResult
+
+    /** Synchronous failure occurred while submitting the notification request. */
+    data class Failed(val errorType: String) : NotificationDispatchResult
+}
+
+fun interface SpendingAlertNotificationDispatcher {
+    fun dispatch(payload: SpendingAlertNotificationPayload): NotificationDispatchResult
+}
+
+class AndroidSpendingAlertDispatcher(
+    private val context: Context
+) : SpendingAlertNotificationDispatcher {
+    override fun dispatch(payload: SpendingAlertNotificationPayload): NotificationDispatchResult {
+        return SpendingAlertNotifier.dispatchSingleThresholdNotification(context, payload)
+    }
+}
 
 data class PendingAlertDecision(
-    val newlyExceededThresholds: List<Long>,
-    val updatedNotifiedState: NotifiedAlertState?
-)
+    val pendingToDispatch: List<PendingAlertNotification>,
+    val activeSubmittedThresholds: Set<Long>,
+    val requiresStateCleanup: Boolean
+) {
+    val newlyExceededThresholds: List<Long>
+        get() = pendingToDispatch.map { it.thresholdToman }
+}
 
 object SpendingAlertNotifier {
 
     private const val CHANNEL_ID = "spending_alerts_channel"
     private const val GROUP_KEY = "com.bankmanaging.app.SPENDING_ALERTS"
     private const val TEST_NOTIFICATION_ID = 1999
+    private const val MIN_THRESHOLD_NOTIFICATION_ID = 2000
+    private const val NOTIFICATION_ID_SPAN = 2_000_000_000
+
+    /**
+     * Computes a deterministic, stable Android notification ID for a given `(monthKey, thresholdToman)`
+     * pair so retries after failures or process interruptions replace/update the existing notification
+     * in place rather than creating duplicate visible notification cards.
+     */
+    fun deterministicNotificationId(monthKey: String, thresholdToman: Long): Int {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$monthKey:$thresholdToman".toByteArray(Charsets.UTF_8))
+        val positiveInt = ((digest[0].toInt() and 0x7F) shl 24) or
+            ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or
+            (digest[3].toInt() and 0xFF)
+        return MIN_THRESHOLD_NOTIFICATION_ID + (positiveInt % NOTIFICATION_ID_SPAN)
+    }
 
     fun hasNotificationPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -57,12 +144,14 @@ object SpendingAlertNotifier {
     }
 
     /**
-     * Pure deterministic evaluation of which thresholds newly exceeded [currentMonthOutcome]
-     * for [currentMonthKey] given the live [notifiedState].
+     * Pure deterministic evaluation of which thresholds for [currentMonthKey] require notification
+     * dispatch (either newly exceeded or retained as [AlertDispatchStatus.PENDING] /
+     * [AlertDispatchStatus.RETRYABLE_FAILURE] in [NotifiedAlertState.pendingOutbox]) given the live
+     * validated [notifiedState].
      *
      * Used inside [PreferencesRepository.evaluateAndCommitSpendingAlerts] under the shared
-     * process-wide mutex so deduplication and persistence are atomic with respect to recovery
-     * and concurrent broadcasts.
+     * process-wide mutex so deduplication, outbox persistence, and dispatch are atomic with respect
+     * to recovery, settings updates, and concurrent SMS broadcasts.
      */
     fun computePendingAlertDecision(
         currentMonthOutcome: Long,
@@ -72,73 +161,98 @@ object SpendingAlertNotifier {
         notifiedState: NotifiedAlertState
     ): PendingAlertDecision {
         if (!alertsEnabled || thresholds.isEmpty()) {
-            return PendingAlertDecision(emptyList(), null)
+            return PendingAlertDecision(
+                pendingToDispatch = emptyList(),
+                activeSubmittedThresholds = emptySet(),
+                requiresStateCleanup = false
+            )
         }
 
-        val activeNotified = if (notifiedState.monthKey == currentMonthKey) {
+        val validThresholds = thresholds
+            .filter { it > 0L }
+            .distinct()
+            .sorted()
+
+        val activeSubmitted = if (notifiedState.monthKey == currentMonthKey) {
             notifiedState.notifiedThresholds
         } else {
             emptySet()
         }
 
-        val newlyExceeded = thresholds
-            .filter { it > 0L }
-            .distinct()
-            .sorted()
-            .filter { threshold -> currentMonthOutcome > threshold && threshold !in activeNotified }
-
-        if (newlyExceeded.isEmpty()) {
-            val rolloverUpdate = if (
-                notifiedState.monthKey != currentMonthKey &&
-                notifiedState.notifiedThresholds.isNotEmpty()
-            ) {
-                NotifiedAlertState(currentMonthKey, emptySet())
-            } else {
-                null
+        val existingPendingByThreshold = notifiedState.pendingOutbox
+            .filter {
+                it.monthKey == currentMonthKey &&
+                    it.status != AlertDispatchStatus.SUBMITTED &&
+                    it.thresholdToman !in activeSubmitted
             }
-            return PendingAlertDecision(emptyList(), rolloverUpdate)
+            .associateBy { it.thresholdToman }
+
+        val pendingToDispatch = validThresholds
+            .filter { threshold -> currentMonthOutcome > threshold && threshold !in activeSubmitted }
+            .map { threshold ->
+                val existing = existingPendingByThreshold[threshold]
+                if (existing != null) {
+                    existing.copy(
+                        notificationId = deterministicNotificationId(currentMonthKey, threshold),
+                        lastOutcomeToman = currentMonthOutcome
+                    )
+                } else {
+                    PendingAlertNotification(
+                        monthKey = currentMonthKey,
+                        thresholdToman = threshold,
+                        notificationId = deterministicNotificationId(currentMonthKey, threshold),
+                        status = AlertDispatchStatus.PENDING,
+                        attemptCount = 0,
+                        lastOutcomeToman = currentMonthOutcome
+                    )
+                }
+            }
+
+        val monthRolledOverWithData = notifiedState.monthKey != currentMonthKey &&
+            (notifiedState.notifiedThresholds.isNotEmpty() || notifiedState.pendingOutbox.isNotEmpty())
+        val hasStaleOutboxEntries = notifiedState.pendingOutbox.any { existing ->
+            pendingToDispatch.none {
+                it.monthKey == existing.monthKey && it.thresholdToman == existing.thresholdToman
+            }
         }
 
         return PendingAlertDecision(
-            newlyExceededThresholds = newlyExceeded,
-            updatedNotifiedState = NotifiedAlertState(
-                monthKey = currentMonthKey,
-                notifiedThresholds = activeNotified + newlyExceeded
-            )
+            pendingToDispatch = pendingToDispatch,
+            activeSubmittedThresholds = activeSubmitted,
+            requiresStateCleanup = monthRolledOverWithData || hasStaleOutboxEntries
         )
     }
 
     /**
-     * Posts privacy-hardened notifications (VISIBILITY_PRIVATE with a generic public lock-screen
-     * version so no financial amounts leak) for the already-validated [newlyExceededThresholds].
+     * Submits a single privacy-hardened notification (`VISIBILITY_PRIVATE` with a generic public
+     * lock-screen version so no financial amounts leak) to Android's [NotificationManagerCompat].
+     *
+     * Never silently swallows exceptions; returns an explicit [NotificationDispatchResult].
      */
     @SuppressLint("MissingPermission")
-    fun postThresholdNotifications(
+    fun dispatchSingleThresholdNotification(
         context: Context,
-        newlyExceededThresholds: List<Long>,
-        currentMonthOutcome: Long,
-        monthLabel: String,
-        persianDigits: Boolean
-    ) {
-        if (newlyExceededThresholds.isEmpty()) return
-        if (!hasNotificationPermission(context)) return
+        payload: SpendingAlertNotificationPayload
+    ): NotificationDispatchResult {
+        if (!hasNotificationPermission(context)) {
+            return NotificationDispatchResult.PermissionDenied
+        }
 
-        ensureChannel(context)
-        val manager = NotificationManagerCompat.from(context)
-        val openAppIntent = createOpenAppPendingIntent(context)
-        val formattedOutcome = Formatters.formatToman(currentMonthOutcome, persianDigits)
-        val publicNotification = buildPublicNotification(
-            context = context,
-            title = context.getString(R.string.alerts_public_notification_title),
-            body = context.getString(R.string.alerts_public_notification_body),
-            openAppIntent = openAppIntent
-        )
-
-        for (threshold in newlyExceededThresholds) {
-            val formattedThreshold = Formatters.formatToman(threshold, persianDigits)
+        return try {
+            ensureChannel(context)
+            val manager = NotificationManagerCompat.from(context)
+            val openAppIntent = createOpenAppPendingIntent(context)
+            val formattedOutcome = Formatters.formatToman(payload.currentMonthOutcomeToman, payload.persianDigits)
+            val formattedThreshold = Formatters.formatToman(payload.thresholdToman, payload.persianDigits)
+            val publicNotification = buildPublicNotification(
+                context = context,
+                title = context.getString(R.string.alerts_public_notification_title),
+                body = context.getString(R.string.alerts_public_notification_body),
+                openAppIntent = openAppIntent
+            )
             val privateBody = context.getString(
                 R.string.alerts_notification_body,
-                monthLabel,
+                payload.monthLabel,
                 formattedOutcome,
                 formattedThreshold
             )
@@ -156,47 +270,13 @@ object SpendingAlertNotifier {
                 .setContentIntent(openAppIntent)
                 .build()
 
-            val notifId = 2000 + (threshold.hashCode() and 0x0FFF)
-            runCatching { manager.notify(notifId, notification) }
+            manager.notify(payload.notificationId, notification)
+            NotificationDispatchResult.Submitted
+        } catch (_: SecurityException) {
+            NotificationDispatchResult.PermissionDenied
+        } catch (e: RuntimeException) {
+            NotificationDispatchResult.Failed(e::class.java.simpleName)
         }
-    }
-
-    /**
-     * Convenience wrapper that evaluates and posts notifications directly.
-     * Callers operating alongside encrypted preferences and recovery MUST coordinate via
-     * [PreferencesRepository.evaluateAndCommitSpendingAlerts].
-     */
-    @SuppressLint("MissingPermission")
-    fun evaluateAndNotify(
-        context: Context,
-        currentMonthOutcome: Long,
-        monthLabel: String,
-        currentMonthKey: String,
-        alertsEnabled: Boolean,
-        thresholds: List<Long>,
-        notifiedState: NotifiedAlertState,
-        persianDigits: Boolean
-    ): NotifiedAlertState? {
-        if (!alertsEnabled || thresholds.isEmpty()) return null
-        if (!hasNotificationPermission(context)) return null
-
-        val decision = computePendingAlertDecision(
-            currentMonthOutcome = currentMonthOutcome,
-            currentMonthKey = currentMonthKey,
-            alertsEnabled = alertsEnabled,
-            thresholds = thresholds,
-            notifiedState = notifiedState
-        )
-        if (decision.newlyExceededThresholds.isNotEmpty()) {
-            postThresholdNotifications(
-                context = context,
-                newlyExceededThresholds = decision.newlyExceededThresholds,
-                currentMonthOutcome = currentMonthOutcome,
-                monthLabel = monthLabel,
-                persianDigits = persianDigits
-            )
-        }
-        return decision.updatedNotifiedState
     }
 
     @SuppressLint("MissingPermission")
@@ -204,38 +284,44 @@ object SpendingAlertNotifier {
         context: Context,
         currentMonthOutcome: Long,
         persianDigits: Boolean
-    ): Boolean {
-        if (!hasNotificationPermission(context)) return false
-        ensureChannel(context)
+    ): NotificationDispatchResult {
+        if (!hasNotificationPermission(context)) {
+            return NotificationDispatchResult.PermissionDenied
+        }
 
-        val openAppIntent = createOpenAppPendingIntent(context)
-        val publicNotification = buildPublicNotification(
-            context = context,
-            title = context.getString(R.string.alerts_public_notification_title),
-            body = context.getString(R.string.alerts_public_test_notification_body),
-            openAppIntent = openAppIntent
-        )
-        val privateBody = context.getString(
-            R.string.alerts_test_notification_body,
-            Formatters.formatToman(currentMonthOutcome, persianDigits)
-        )
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_alert)
-            .setContentTitle(context.getString(R.string.alerts_test_notification_title))
-            .setContentText(privateBody)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(privateBody))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_REMINDER)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setPublicVersion(publicNotification)
-            .setAutoCancel(true)
-            .setContentIntent(openAppIntent)
-            .build()
+        return try {
+            ensureChannel(context)
+            val openAppIntent = createOpenAppPendingIntent(context)
+            val publicNotification = buildPublicNotification(
+                context = context,
+                title = context.getString(R.string.alerts_public_notification_title),
+                body = context.getString(R.string.alerts_public_test_notification_body),
+                openAppIntent = openAppIntent
+            )
+            val privateBody = context.getString(
+                R.string.alerts_test_notification_body,
+                Formatters.formatToman(currentMonthOutcome, persianDigits)
+            )
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification_alert)
+                .setContentTitle(context.getString(R.string.alerts_test_notification_title))
+                .setContentText(privateBody)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(privateBody))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
+                .setAutoCancel(true)
+                .setContentIntent(openAppIntent)
+                .build()
 
-        return runCatching {
             NotificationManagerCompat.from(context).notify(TEST_NOTIFICATION_ID, notification)
-            true
-        }.getOrDefault(false)
+            NotificationDispatchResult.Submitted
+        } catch (_: SecurityException) {
+            NotificationDispatchResult.PermissionDenied
+        } catch (e: RuntimeException) {
+            NotificationDispatchResult.Failed(e::class.java.simpleName)
+        }
     }
 
     private fun buildPublicNotification(
